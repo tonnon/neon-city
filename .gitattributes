@@ -1,0 +1,2 @@
+# Preserva os bytes (os .cmd/.ps1 do instalador precisam de CRLF)
+* -text

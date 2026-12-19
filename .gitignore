@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+
+# Saida gerada por `python tools/make_kit.py` (contem arquivos do cliente Tibia e passa do limite do GitHub)
+/pack_out/
+/neon5_out/
+/server_out/
+/kit/NeonCity_v*/
+
+# Mapas gerados por `python tools/map_poster.py`: so as previas leves vao para o repositorio
+/mapa_out/*
+!/mapa_out/neoncity_poster_preview.jpg
+!/mapa_out/veiculos_catalogo.png
+!/mapa_out/veiculos_animacao.gif
+
+# Nunca versionar
+*.sql
+.env
+.claude/settings.local.json
