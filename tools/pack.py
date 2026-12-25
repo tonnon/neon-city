@@ -1,7 +1,21 @@
 """Build the cyberpunk object pack: new sprites + Tibia.dat entries + items.otb + items.xml."""
 import struct, sys, os
 sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.abspath(__file__)))
-import tibia, sprites as S, vehicles as VH, sprites5 as S5, sprites6 as S6, sprites7 as S7, sprites8 as S8
+import tibia, vehicles as VH
+
+
+class Preguica:
+    """módulo de arte cujas funções viram pedidos de render (feitos em paralelo no render_all)."""
+
+    def __init__(self, nome):
+        self._n = nome; self._m = __import__(nome)
+
+    def __getattr__(self, k):
+        v = getattr(self._m, k)
+        return (lambda *a, **kw: (self._n, k, a, kw)) if callable(v) else v
+
+
+S, S5, S6, S7, S8 = (Preguica(n) for n in ('sprites', 'sprites5', 'sprites6', 'sprites7', 'sprites8'))
 
 import otpaths as P
 DAT_IN, SPR_IN, OTB_IN, XML_IN = P.DAT, P.SPR, P.OTB, P.XML
@@ -20,23 +34,43 @@ WALL = dict(dat=[2, 12, 13, 14, 15], otb=0x2007, top=2)
 TRIM = dict(dat=[2, 13], otb=0x2000, top=2)
 # platibanda do telhado (o telhado tem escada): bloqueia a passagem, mas deixa passar magia/flecha
 RAIL = dict(dat=[2, 12, 13], otb=0x2001, top=2)
+# v12: vão de porta sempre aberto e tudo que passa por cima da cabeça no mesmo quadro (desenhado depois das criaturas)
+ARCH = dict(dat=[3, 13], otb=0x2000, top=3)
+# piso de passarela que NÃO esconde os andares de cima de quem passa embaixo (dat 22 = DontHide)
+DECK = dict(dat=[13, 22, 30], otb=0x0, top=None, group=1, speed=130)
+# desenho rente ao chão (tapete, faixa, pegada): borda, desenhada logo depois do piso e antes de tudo
+CHAO = dict(dat=[1, 13], otb=0x2000, top=1)
+# bloqueia o passo sem a marca OnBottom: suspenso ou empilhado num andar de cima, não esconde os prédios
+CAIXA = dict(dat=[12, 13], otb=0x1, top=None)
+# armário do depot: bloqueia, abre como recipiente e é um depot para o servidor (o mapa grava o depot da cidade em cada um)
+DEPOT = dict(dat=[2, 4, 12, 13], otb=0x2001, top=2, xml='<attribute key="type" value="depot" />')
+WATERG = dict(dat=[12, 13, 14 + 1, 30], otb=0x5, top=None, group=1, speed=130)
 
+# escadas novas: o servidor troca de andar pelo atributo floorchange do items.xml
+SOBE = dict(dat=[13], otb=0x0, top=None, xml='<attribute key="floorchange" value="north" />')
+DESCE = dict(dat=[13, 30], otb=0x0, top=None, group=1, speed=130, xml='<attribute key="floorchange" value="down" />')
 OBJ = []   # each: key, name, desc, frames(list of PIL images), kind, light(level,color) or None, minimap
 
 
-def add(key, name, desc, frames, kind, light=None, minimap=None):
-    OBJ.append(dict(key=key, name=name, desc=desc, frames=frames, kind=kind, light=light, minimap=minimap))
+def add(key, name, desc, frames, kind, light=None, minimap=None, px=1, py=1, pz=1):
+    """frames = imagens (ou L(...), renderizado em paralelo) na ordem quadro -> pz -> py -> px. px/py/pz = padrão do dat:
+    o cliente escolhe a imagem pela posição do quadro no mapa (x % px, y % py, z % pz)."""
+    OBJ.append(dict(key=key, name=name, desc=desc, frames=frames, kind=kind, light=light, minimap=minimap, pat=(px, py, pz)))
+
+
+def L(mod, fn, *args, **kw):
+    """imagem preguiçosa: o build() chama mod.fn(*args, **kw) num processo auxiliar (rendera.py)."""
+    return (mod, fn, args, kw)
 
 
 # carros estacionados (modelos de tools/vehicles.py com as cores aplicadas)
 for key, kind, cols, nm in VH.PARKED:
     for facing in ('east', 'south'):
-        add(f'car_{key}_{facing}', nm, 'Estacionado. O alarme pisca em neon.', [VH.item_sprite(kind, VH.C(*cols), facing)],
+        add(f'car_{key}_{facing}', nm, 'Estacionado. O alarme pisca em neon.', [L('vehicles', 'item_sprite', kind, cols, facing)],
             SOLID, (2, 215), 129)
-SPIN = VH.type_colors('spinner', 0)
 for facing in ('east', 'south'):
     add(f'spinner_{facing}', 'viatura voadora', 'Uma viatura voadora da policia. Nao encoste.',
-        [VH.item_sprite('spinner', SPIN, facing, lift=8 + f, frame=f) for f in (0, 1)], SOLID, (3, 180), 129)
+        [L('vehicles', 'item_sprite', 'spinner', VH.TYPES['spinner'][1][0], facing, lift=5 + f, frame=f) for f in (0, 1)], SOLID, (3, 180), 129)
 add('billboard', 'telao holografico', 'Anuncios sem fim, dia e noite.', [S.billboard(f) for f in range(3)], SOLID, (5, 184), 186)
 for col in ('rosa', 'ciano'):
     add(f'hologram_{col}', 'holograma publicitario', 'Uma propaganda gigante em holograma.', [S.hologram(col, f) for f in range(4)], SOLID, (5, S.LIGHT[col]), 186)
@@ -177,42 +211,54 @@ add('rack_servidor', 'rack de servidores', 'Milhares de mentes rodando aqui dent
     SOLID, (2, 30), 186)
 
 
+# ---- v12: arte nova nas chaves antigas (os ids não mudam) e, no fim, os itens novos ----
+import types, itens12
+KINDS = types.SimpleNamespace(SOLID=SOLID, SIGN=SIGN, FLOAT=FLOAT, PICK=PICK, GROUND=GROUND, ROADG=ROADG, WALL=WALL, TRIM=TRIM,
+                              RAIL=RAIL, ARCH=ARCH, DECK=DECK, WATERG=WATERG, CHAO=CHAO, CAIXA=CAIXA, SOBE=SOBE, DESCE=DESCE, DEPOT=DEPOT)
+itens12.trocar(OBJ, L)
+itens12.registrar(add, L, KINDS)
+# estacionados: um grupo de quadros por carro e direção (cada quadro coberto bloqueia; a frente aponta para e, s, w ou n)
+import objetos
+for key, kind, cols, nm in VH.PARKED:
+    for rumo in VH.RETAS:
+        nx, ny = VH.grupo_tam(kind, rumo); objetos.GRUPO[f'carro_{key}_{rumo}'] = (nx, ny)
+        for i in range(nx * ny):
+            add(f'carro_{key}_{rumo}_{i}', nm, 'Estacionado. O alarme pisca em neon.', [L('vehicles', 'quadro_estacionado', key, rumo, i)], SOLID, (2, 215) if i == 0 else None, 129)
+itens12.registrar_v13(add, L, KINDS)
+
+
 # ---- outfits (creatures): looktypes appended after the original outfits ----
 # frames[fase][direção N,E,S,W] -> tupla de camadas (imagem base, template de cores); animate_always
 OUTFITS = []
-for kind in VH.TYPES:              # veículos: 4 fases (0 parado, 1..3 rodas girando), 2 camadas (cores no XML do NPC)
-    frames, anim = VH.outfit_frames(kind)
-    OUTFITS.append(('v_' + kind, frames, anim))
 for kind in ('vigia', 'entrega', 'policia'):
     OUTFITS.append(('drone_' + kind, [[(S5.drone_outfit(kind, f),)] * 4 for f in range(4)], True))
-# curva suave: vista diagonal por um passo na esquina. Um outfit por diagonal (ne, se, sw, nw) com a mesma imagem
-# nas 4 direções: a imagem não depende da direção que o cliente atribui ao carro no meio da troca (era o "flick").
-for kind in VH.TYPES:
-    dfr, anim = VH.diag_frames(kind)
-    for dn in VH.DIAG:
-        OUTFITS.append(('vd_%s_%s' % (kind, dn), [[row[dn]] * 4 for row in dfr], anim))
+# veículos: 16 outfits seguidos por carro (tipo + cor), um para cada direção de 22,5 em 22,5 graus, na ordem de VH.RUMOS (o neon_veiculo.lua
+# soma o número da direção ao primeiro). A mesma imagem vale para as 4 posições do outfit: o desenho nunca depende da direção que o
+# cliente ou o servidor atribuem ao NPC. Fases só nas direções retas: 0 parado, 1..3 rodas girando.
+for kind, i in VH.UNIDADES:
+    for rumo in VH.RUMOS:
+        OUTFITS.append((VH.look_key(kind, i, rumo), L('vehicles', 'outfit', kind, i, rumo), VH.KINDS[kind][1] and rumo in VH.RETAS))
 
 
-# ---------------------------------------------------------------- sprite encoding
-def encode(tile):
-    px = tile.load(); data = bytearray(); i = 0; n = 1024
-    pix = [px[k % 32, k // 32] for k in range(n)]
-    while i < n:
-        t = 0
-        while i < n and pix[i][3] == 0:
-            t += 1; i += 1
-        if i >= n:
-            break
-        c0 = i
-        while i < n and pix[i][3] != 0:
-            i += 1
-        cols = pix[c0:i]
-        data += struct.pack('<HH', t, len(cols))
-        for c in cols:
-            data += bytes(c[:3])
-    if not data:
-        return None
-    return b'\xff\x00\xff' + struct.pack('<H', len(data)) + bytes(data)
+# ---------------------------------------------------------------- sprite encoding (rendera.py, em paralelo)
+def render_all():
+    """codifica todas as imagens de OBJ e OUTFITS em processos auxiliares; devolve (itens, outfits) já em registros .spr."""
+    import rendera
+    from concurrent.futures import ProcessPoolExecutor
+    jobs = [o['frames'] for o in OBJ]
+    out_jobs = [f if isinstance(f, tuple) else [im for fimgs in f for limgs in fimgs for im in limgs] for _, f, _ in OUTFITS]
+    n = max(1, min(10, (os.cpu_count() or 4) - 4))
+    main = sys.modules['__main__']; arq = main.__dict__.pop('__file__', None)   # o processo auxiliar não reimporta este script
+    try:
+        with ProcessPoolExecutor(n) as ex:
+            import objetos
+            list(ex.map(objetos.prepara, sorted(objetos.UNID), chunksize=1))      # cada peça grande é desenhada uma vez só
+            list(ex.map(VH.prepara, VH.TAREFAS, chunksize=1))                     # e cada carro, em todas as cores
+            r = list(ex.map(rendera.job, jobs + out_jobs, chunksize=2))
+    finally:
+        if arq:
+            main.__file__ = arq
+    return r[:len(jobs)], r[len(jobs):]
 
 
 def build():
@@ -254,18 +300,16 @@ def build():
             new_sprites.append(rec); seen[rec] = spr_count + len(new_sprites)
         return seen[rec]
     entries = bytearray(); otb_nodes = []; xml = []; ids = {}
+    ITEMS, OUTF = render_all()
     for k, o in enumerate(OBJ):
         cid = ni + 1 + k; sid = FIRST_SID + k
+        assert o['key'] not in ids, ('chave repetida', o['key'])
         ids[o['key']] = sid
-        W, H = o['frames'][0].size
-        w, h = W // 32, H // 32
-        fr = len(o['frames'])
-        spr_ids = []
-        for img in o['frames']:
-            for ty in range(h):
-                for tx in range(w):
-                    tile = img.crop((W - (tx + 1) * 32, H - (ty + 1) * 32, W - tx * 32, H - ty * 32))
-                    spr_ids.append(sprite_id(encode(tile)))
+        w, h, _ = ITEMS[k][0]
+        px, py, pz = o['pat']
+        assert all(q[:2] == (w, h) for q in ITEMS[k]) and len(ITEMS[k]) % (px * py * pz) == 0, ('imagens', o['key'], len(ITEMS[k]))
+        fr = len(ITEMS[k]) // (px * py * pz)
+        spr_ids = [sprite_id(rec) for q in ITEMS[k] for rec in q[2]]
         e = bytearray()
         if o['kind'].get('speed'):
             e.append(0); e += struct.pack('<H', o['kind']['speed'])
@@ -280,7 +324,7 @@ def build():
         e.append(0xFF)
         e += bytes([w, h])
         if w > 1 or h > 1: e.append(32 * max(w, h))
-        e += bytes([1, 1, 1, 1, fr])
+        e += bytes([1, px, py, pz, fr])
         e += struct.pack('<%dI' % len(spr_ids), *spr_ids)
         entries += e
         # otb node data (unescaped)
@@ -292,35 +336,35 @@ def build():
         if o['kind']['top']: nd += bytes([0x2B]) + struct.pack('<HB', 1, o['kind']['top'])
         if o['kind'].get('speed'): nd += bytes([0x14]) + struct.pack('<HH', 2, o['kind']['speed'])
         otb_nodes.append((o['kind'].get('group', 0), bytes(nd)))
-        extra = '<attribute key="weight" value="20" />' if o['kind'] is PICK else ''
+        extra = '<attribute key="weight" value="20" />' if o['kind'] is PICK else o['kind'].get('xml', '')
         xml.append(f'<item id="{sid}" article="um" name="{o["name"]}"><attribute key="description" value="{o["desc"]}" />{extra}</item>')
     oentries = bytearray(); looktypes = {}
     for k, (okey, frames, anim) in enumerate(OUTFITS):
         looktypes[okey] = no + 1 + k
-        layers = len(frames[0][0])
-        W, H = frames[0][0][0].size; w, h = W // 32, H // 32
-        spr_ids = []
+        w, h, _ = OUTF[k][0]
         # ordem do dat: fase -> direção (patternX) -> camada -> altura -> largura (tile 0 = canto inferior direito)
-        for fimgs in frames:
-            for limgs in fimgs:
-                assert len(limgs) == layers
-                for img in limgs:
-                    for ty in range(h):
-                        for tx in range(w):
-                            spr_ids.append(sprite_id(encode(img.crop((W - (tx + 1) * 32, H - (ty + 1) * 32,
-                                                                      W - tx * 32, H - ty * 32)))))
+        if isinstance(frames, tuple):          # uma camada; uma imagem por fase, igual nas 4 direções (veículos v12)
+            layers, nfr = 1, len(OUTF[k])
+            spr_ids = [sprite_id(rec) for q in OUTF[k] for _ in range(4) for rec in q[2]]
+        else:
+            layers, nfr = len(frames[0][0]), len(frames)
+            spr_ids = [sprite_id(rec) for q in OUTF[k] for rec in q[2]]
         e = bytearray()
         if anim: e.append(27)
         e.append(0xFF)
         e += bytes([w, h])
         if w > 1 or h > 1: e.append(32 * max(w, h))
-        e += bytes([layers, 4, 1, 1, len(frames)])
+        e += bytes([layers, 4, 1, 1, nfr])
         e += struct.pack('<%dI' % len(spr_ids), *spr_ids)
         oentries += e
     new_dat = bytearray(dat[:items_end]) + entries + dat[items_end:outfits_end] + oentries + dat[outfits_end:]
     struct.pack_into('<H', new_dat, 4, ni + len(OBJ))
     struct.pack_into('<H', new_dat, 6, no + len(OUTFITS))
     ids['_looktypes'] = looktypes
+    # para o gerador do mapa: chaves que não bloqueiam a passagem e o tamanho (quadros) das peças grandes
+    import objetos
+    ids['_solto'] = sorted(o['key'] for o in OBJ if 12 not in o['kind']['dat'])
+    ids['_grupo'] = {u: list(n) for u, n in objetos.GRUPO.items()}
     # otb: rebuild file from the parsed tree
     otb = open(OTB_IN, 'rb').read()
     root = tibia.parse_nodes(otb, 4)

@@ -1,4 +1,4 @@
-# Como o gerador da Neon City está organizado (v7)
+# Como o gerador da Neon City está organizado (v13)
 
 ## Índice
 1. Arquivos e fluxo
@@ -22,9 +22,13 @@
 | `tools/make_kit.py` | Tudo em sequência: pack → build5 → server5 → copia para `kit/NeonCity_v<VERSION>` (modelos do instalador em `kit/_modelo`, marcador `__V__`) → gera `LEIA.txt`. `--sem-pack` reaproveita o `pack_out` quando sprites e itens não mudaram (economiza ~3 min). |
 | `tools/ld_audit.py` | Auditoria de level design (alcance, distâncias, becos, variedade, uso do solo, nós). `--json` para saída de máquina. |
 | `tools/traffic_sim.py` | Simulação de trânsito em milissegundos que reproduz o `neon_veiculo.lua` com todos os carros ao mesmo tempo. |
-| `tools/vehicles.py` | Veículos em voxel (12 tipos em `TYPES`, estacionados em `PARKED`): render nas 4 direções por rotação real, 4 fases (rodas), outfit com 2 camadas (base cinza + template de cores). `python tools/vehicles.py` gera a prévia. |
-| `tools/sprites7.py` | Peças das pontes (guarda-corpo, lateral com pilares, juntas, poste, pórtico). |
-| `tools/sprites8.py` | Renderer voxel novo (`Vox` + `render`): fachadas `fach_urb`/`fach_mx` (cada andar com laje, peitoril, faixa de vidro e verga), platibandas `parap_<cor>`, lajes, equipamentos de telhado (AC, caixa d'água, antena, claraboia) e toda a decoração do Matrix. `preview()` gera `mapa_out/pecas_v8.png`. Objetos altos: no máximo ~1 andar (32 px) e sólidos, senão viram "tora deitada" na projeção 45°. |
+| `tools/vehicles.py` | 12 tipos de veículo em voxel, 16 rumos (um outfit por rumo, mesma imagem nas 4 direções). `python tools/vehicles.py` gera a prévia. |
+| `tools/vox9.py`, `rendera.py` | Renderer voxel atual e renderização em paralelo com cache (`pack_out/cache`). |
+| `tools/pisos.py`, `fachadas.py`, `itens12.py` | Pisos, famílias de fachada (`FAM`), platibandas, paredes e portas; registro no pacote. |
+| `tools/objetos.py` + `objetos_casa/neon/rua/lugar.py` | Objetos de cena. `@ob` = peça, `@linha` = corrida, `@troca` = arte nova para item antigo. |
+| `tools/salas.py`, `temas.py`, `cenas*.py` | A linguagem de cena, os temas genéricos e as cenas de cada lugar. |
+| `tools/foto.py` | Prévia de um recorte como o cliente mostra. Use antes do pôster: leva segundos. |
+| `tools/sprites*.py`, `voxcar.py` | Legado (peças da v11 que ainda têm id reservado). |
 | `tools/map_poster.py` | Pôster completo, recortes por distrito e por andar em `mapa_out/`. Rode depois do make_kit. |
 | `tools/neon2.py` | Legado (v6). Só serve de referência. |
 
@@ -89,18 +93,20 @@ Dependências: `pip install pillow numpy lupa scipy`.
    itens entram em `post_streets`. `NO_FURNITURE`/`NO_PARK` impedem mobiliário e carros parados no tabuleiro.
    Só é travessia (`crossing`) se houver água dos dois lados do tabuleiro; a ponta de rua que só avança sobre
    a margem vira cais: guarda-corpo (estendido até a terra firme) e lateral, sem calçada, junta nem pórtico.
-5c. Profundidade (citykit `build`, flag `DEPTH` = pack com os itens v8): andares de cima usam a fachada do
-   distrito (`fach_mx` no Matrix, `fach_urb` no resto); telhado ROOF_IRON/GLASS/TEAL vira laje + platibanda
-   neon na cor de `PARAPET_COLOR[zona]`. ROOF_TAR (telhados andáveis da Murada) não muda. `rooftop(..., props=None)`
-   põe equipamentos organizados (fileira de AC na borda norte, caixa d'água no NE, antena se ≥3 andares,
-   claraboias na linha do meio); passar `props` explícito volta ao sorteio antigo. Nunca use o mesmo piso no
-   chão e no telhado (era o que deixava o Matrix "flat").
-5e. Backdoors e Château (Matrix): ver as funções `backdoors()`, `backdoor_bridge()` e `chateau()` do neon7. O
-   labirinto usa células em coordenadas ímpares com paredes por borda (`_bd_medge`, estilo `branco`); as
-   escadas são folhas forçadas do labirinto de cada andar (N = chegada, S = escada) e ligam regiões distintas.
-   O vão do Château é feito tirando o piso (`tiles.pop`) no z6/z5 e contornando com `edge(..., 'balaustre')`.
-5f. Andares mobiliados: `furnish_upper()` (neon7 12c) antes de `connect_floors()`. Tema por andar em `THEMES`;
-   cada peça entra por `_Floor.put`, que recusa se o andar perder a conexão.
+5c. Profundidade. O cliente esconde os andares quando há piso ou parede acima do jogador em (x+k, y+k, 7−k). Por isso os andares recuam
+   só pelo norte e pelo oeste (`citykit.erode`) e as faces sul e leste ficam alinhadas: 99,5% dos quadros de rua mostram todos os
+   andares (o resto é soleira de porta). Cada zona tem família de fachada, parede interna e telhado em `citykit.VISUAL`. Peças
+   suspensas (lona, varal, lanterna, letreiro, cortiço) vão no z6..z3 em tile sem piso, na coordenada do que cobrem. Nunca use o
+   mesmo piso no chão e no telhado.
+5e. Cenas (12c, nesta ordem): `cenas.estrutura` → `connect_floors` → `cenas.interiores` → `cenas.telhados` → `cenas.pracas` (que chama
+   `cenas_bairro.bairro`). `cenas.rua()` roda por último, em `post_streets`, porque o neon_streets limpa o asfalto. Regra da casa: todo
+   objeto pertence a uma cena com motivo (quem usa, para quê); o que não cabe vira aviso em `salas.AVISOS`, que deve ficar vazio.
+5e2. Quinas, platibandas e baias (v13): a quina SO/NE de cada andar é um quadro cheio de fachada (`fachadas.quina`), porque a parede
+   inclinada sozinha mostra o piso de dentro; torre a prumo usa `qr_`. Estacionamento junto à faixa vira baia de 4, 8 ou 12 quadros na
+   primeira fileira da calçada (`neon_streets.recorta_baias`), com a segunda fileira livre para o pedestre. O build5 falha com quina
+   aberta ou carro estacionado a menos de 2 quadros da faixa.
+5f. O `R` do neon7 é um gerador só: uma chamada a mais em um distrito muda os prédios genéricos dos seguintes, e as cenas do
+   `cenas_bairro` usam coordenadas do mapa. Para sortear algo novo, crie um `random.Random` próprio.
 5d. Matrix (seção 4): grade de quadras 4×4, eixos de passeio com fluxo de código (`MX_FLOW`) e totem de código em
    cada cruzamento. Cada quadra tem um tema e só itens do tema (Construto, Saguão, Escritório, Coelho Branco,
    Programa de Treino, Bloco Corrompido, déjà vu, Restaurante, Estação Limbo, torres gêmeas, Corredor do
@@ -128,19 +134,14 @@ Dependências: `pip install pillow numpy lupa scipy`.
   rota fica em `FLEET`.
 - `FLEET` lista tipos de `vehicles.TYPES` por rota; cada unidade de um tipo pega a próxima combinação de cores
   (vai no XML do NPC, então um modelo vira vários carros).
-- No servidor, cada carro tem o próprio laço de `addEvent` com passo = `ceil(1000*110/velocidade) + 4` ms, o
-  tempo exato que o cliente leva para animar o passo no asfalto: por isso eles deslizam. Consequências:
-  **toda faixa precisa de piso de asfalto ROADG (velocidade 110)** e todos os veículos usam a mesma velocidade
-  (700), senão o de trás engasga atrás do da frente. O carro só anda se o 2º quadro à frente (ao longo da rota)
-  não tem outro veículo; pula para frente só se ficar colado em algo que não é jogador por 10 s.
+- No servidor, cada carro tem o próprio laço de `addEvent`. Passo reto de 187,5 ms (velocidade 603) e curva de 375 ms (298): múltiplos
+  de 62,5 ms, que é o intervalo em que o servidor envia pacotes. Fora disso os passos chegam em ritmo irregular e o carro treme.
+- O servidor vira para o sul, uma vez por segundo, todo NPC com `walkinterval="0"`: era a "piscada". Os veículos usam
+  `walkinterval="2000000000"`, raio de spawn 0 e outfits cuja imagem não depende da direção.
+- `setCreatureSpeed` derruba o servidor em criatura que não é jogador: use `doChangeSpeed`.
 - Os carros usam `doMoveCreature(cid, dir, 16)`: nunca o flag padrão, que atravessa parede.
-- Curvas: cada tipo tem 4 outfits diagonais (`vd_<tipo>_ne/se/sw/nw`), cada um com a mesma imagem nas 4 direções.
-  No `neon_veiculo.lua`, `TURN[base] = {ne, se, sw, nw}` e `lookFor()` escolhem a diagonal pela dupla (direção
-  anterior, direção nova); o outfit muda ANTES do `doMoveCreature` da esquina e volta ao base antes do passo
-  seguinte. A versão antiga (2 outfits cw/ccw escolhidos pela direção da criatura, trocados depois do passo)
-  dava o "flick" para o lado contrário.
-- Altura dos veículos: `vehicles.tall()` estica tudo acima de 6 px (rodas) em 1,5×; `tall_k()` reduz o fator por
-  tipo para caber no quadro 3×3 (frente/costas, diagonal e item estacionado de 64 px).
+- Curva = um passo diagonal com 3 rumos intermediários (22,5° cada). O corpo cobre o quadro da criatura e mais um; `NEON_ROAD` guarda
+  os quadros cobertos. Impasse mútuo se resolve em 3 s; colado 10 s em algo que não é jogador, o carro pula à frente.
 
 ## 6. Validação
 `build5.py` falha (e o make_kit para) se houver:
@@ -158,8 +159,8 @@ Dependências: `pip install pillow numpy lupa scipy`.
 - variedade (`cv_area`, `maior_repeticao`, andares);
 - uso do solo por zona e espaçamento dos nós.
 
-Os números da v7 servem de referência: depot 18, banco 34, comida/poções 27, treino 21, loja 62,
-0 becos sem recompensa, 25 nós (mediana de 35 tiles entre vizinhos), 22 carros sem nenhum destravamento.
+Os números da v12 servem de referência: depot 9, banco 33, comida/poções 21, treino 28, loja 23 (Kaji),
+0 becos sem recompensa, 26 nós (mediana de 35 tiles entre vizinhos), 36 veículos sem nenhum destravamento.
 
 Os scripts gerados se validam assim:
 - **Lua:** compile cada `server_out/**/*.lua` com `lupa` (`load(src)` sem executar).

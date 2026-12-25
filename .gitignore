@@ -7,12 +7,12 @@ __pycache__/
 /neon5_out/
 /server_out/
 /kit/NeonCity_v*/
+/kit/*.zip
 
 # Mapas gerados por `python tools/map_poster.py`: so as previas leves vao para o repositorio
 /mapa_out/*
 !/mapa_out/neoncity_poster_preview.jpg
 !/mapa_out/veiculos_catalogo.png
-!/mapa_out/veiculos_animacao.gif
 
 # Nunca versionar
 *.sql

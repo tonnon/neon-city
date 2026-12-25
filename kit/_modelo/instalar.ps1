@@ -1,5 +1,14 @@
 ﻿$ErrorActionPreference = 'Stop'
 $base   = Split-Path -Parent $MyInvocation.MyCommand.Path
+# confere o kit ANTES de mexer em qualquer coisa (quem roda o molde kit\_modelo ou uma copia incompleta cai aqui)
+$falta = @('Tibia.dat', 'novos_sprites.bin', 'items.otb', 'novos_itens.xml', 'neon_area.bin', 'neon_town.bin', 'servidor\arquivos.txt', 'servidor\neon_spawns.xml', 'servidor\neon_actions.xml', 'servidor\neon_globalevents.xml') | Where-Object { -not (Test-Path (Join-Path $base $_)) }
+if ($falta) {
+  Write-Host ''
+  Write-Host 'Esta pasta nao e o kit completo da Neon City. Nada foi alterado.'
+  Write-Host ('Faltam: ' + ($falta -join ', '))
+  Write-Host 'Use a pasta NeonCity_v(numero) inteira (extraia o .zip antes) e rode o INSTALAR.cmd de dentro dela.'
+  exit 1
+}
 $root   = Split-Path -Parent $base
 if (-not (Test-Path (Join-Path $root 'Cliente\data\things\860\Tibia.dat'))) {
   foreach ($c in @('C:\OT_Gabbana', 'D:\OT_Gabbana', (Join-Path $env:USERPROFILE 'Desktop\OT_Gabbana'))) { if (Test-Path (Join-Path $c 'Cliente\data\things\860\Tibia.dat')) { $root = $c; break } }
@@ -112,7 +121,7 @@ try {
   else {
     $x = [IO.File]::ReadAllText($xml, [Text.Encoding]::UTF8)
     if (-not $x.Contains('<item id="32600"')) { Copy-Item $xml $xb }
-    $x = [regex]::Replace($x, '<item id="326\d\d"[^\n]*?</item>\r?\n?', '')
+    $x = [regex]::Replace($x, '<item id="(32[6-9]\d\d|3[3-9]\d\d\d)"[^\n]*?</item>\r?\n?', '')
   }
   $new = [IO.File]::ReadAllText((Join-Path $base 'novos_itens.xml'), [Text.Encoding]::UTF8)
   $i = $x.LastIndexOf('</items>')

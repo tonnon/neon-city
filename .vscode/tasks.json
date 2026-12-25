@@ -1,0 +1,58 @@
+{
+  // Neon City: Terminal > Executar Tarefa (ou Ctrl+Shift+B para jogar no seu PC). Tudo roda tools/jogo.ps1.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Neon City: jogar (meu PC)",
+      "detail": "Liga banco, servidor e cliente; o GOD entra onde foi posicionado por ultimo",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\jogo.ps1", "jogar"],
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Neon City: GOD para um lugar",
+      "detail": "Deslogado: entra la no proximo login. Logado: teleporta na hora",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\jogo.ps1", "goto", "${input:lugar}"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Neon City: GOD para coordenadas",
+      "detail": "x,y,z iguais as do /goto",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\jogo.ps1", "goto", "${input:coords}"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Neon City: status",
+      "detail": "O que esta ligado e onde o GOD esta",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}\\tools\\jogo.ps1", "status"],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "lugar",
+      "type": "pickString",
+      "description": "Para onde levar o GOD?",
+      "options": ["templo", "rua", "construto", "ninsei", "murada", "drivein", "columbario", "arena", "chateau", "backdoors", "esquina"],
+      "default": "templo"
+    },
+    {
+      "id": "coords",
+      "type": "promptString",
+      "description": "Coordenadas x,y,z (as mesmas do /goto)",
+      "default": "15509,15511,7"
+    }
+  ]
+}

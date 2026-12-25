@@ -1,32 +1,37 @@
-"""Veículos da Neon City: modelos em voxel renderizados na projeção oblíqua do Tibia (altura sobe para cima-esquerda).
+"""Veículos da Neon City (v12): modelos em voxel desenhados como os veículos nativos do Tibia.
 
-- 4 direções por rotação real do modelo (não espelhamento: viatura e motos não trocam de lado).
-- Outfit com 2 camadas: a base (pintura em tons de cinza) e o template de cores do Tibia
-  (vermelho = body = pintura, verde = legs = segunda cor, azul = feet = neon, amarelo = head = jaqueta do piloto).
-  O servidor escolhe as cores de cada veículo no XML do NPC, então um modelo vira vários carros.
-- Fases: 0 = parado; 1..3 = rodas girando (o cliente cicla 1..3 enquanto o carro anda).
-- Nada é desenhado no chão em volta do veículo (sem anel de neon, sem sombra sólida, sem peças soltas).
+Por que não a mesma projeção dos prédios: nela a altura anda 45 graus para cima-esquerda e o carro parecia deitado. As bigas
+do cliente original mostram o teto inteiro e a lateral que olha para a câmera (sul quando anda na horizontal, leste quando
+anda na vertical). Aqui cada direção tem a sua câmera:
+    tela x = x - a*z        tela y = b*y - c*z        (a, b, c mudam com a direção, ver camera())
 
-python tools/vehicles.py  -> mapa_out/veiculos_catalogo.png e mapa_out/veiculos_animacao.gif (prévia)."""
-import math, os
+- 16 direções (de 22,5 em 22,5 graus). Cada direção é um outfit próprio com a MESMA imagem nas 4 posições do outfit: o que
+  aparece na tela só depende do outfit que o script escolheu, nunca da direção que o cliente ou o servidor atribuem.
+- Cores já aplicadas (uma camada). Fases: 0 parado (luz de freio), 1..3 rodas girando; nas direções de curva só uma fase.
+- Nada é desenhado no chão em volta do veículo.
+- Estacionados: grupos de quadros carro_<cor>_<e|s|w|n> (cada quadro coberto bloqueia) e as chaves antigas car_*/spinner_*.
+
+python tools/vehicles.py  -> mapa_out/veiculos_catalogo.png (prévia)."""
+import math, os, hashlib
 import numpy as np
 from PIL import Image
 from scipy.ndimage import uniform_filter
 
-SS = 2   # voxels por pixel do jogo (supersampling)
+SS = 3            # voxels por pixel do modelo
+R = 3             # amostras por pixel da tela (em cada eixo)
+TELA = 96         # outfit de 3 x 3 quadros
 
-(EMPTY, PAINT, PAINT2, NEONM, RIDER, GLASS, TIRE, RIM, HUB, CHROME, HEAD, TAIL, DARK, LBAR_R, LBAR_B, SIGN, HELMET,
- VISOR, SEAT, GRILLE, CARGO, THRUST, PANTS) = range(23)
-MASK = {PAINT: (255, 0, 0), PAINT2: (0, 255, 0), NEONM: (0, 0, 255), RIDER: (255, 255, 0)}
-EMISSIVE = {HEAD, TAIL, LBAR_R, LBAR_B, SIGN, VISOR, NEONM, THRUST}
-FIXED = {GLASS: (44, 62, 96), TIRE: (40, 40, 48), RIM: (176, 184, 200), HUB: (62, 64, 76), CHROME: (184, 194, 210),
-         HEAD: (244, 252, 255), TAIL: (255, 44, 70), DARK: (24, 24, 30), LBAR_R: (255, 40, 52), LBAR_B: (48, 112, 255),
-         SIGN: (255, 228, 96), HELMET: (34, 36, 46), VISOR: (60, 240, 255), SEAT: (30, 28, 34), GRILLE: (14, 14, 18),
-         CARGO: (150, 104, 58), THRUST: (110, 236, 255), PANTS: (36, 38, 50)}
-DIM = 0.28          # luz apagada (giroflex alternando)
+(NADA, PINT, PIN2, NEON, JAQ, VID, PNEU, ARO, CUBO, CROMO, FAROL, LANT, FREIO, PRETO, SIR_R, SIR_B, SIR_0, TAXI, CAPA, VISOR, BANCO, GRADE,
+ CARGA, PROP, CALCA, SOMBRA, JUNTA, BRANCO, PELE, LONA, PLACA, SETA) = range(32)
+FIXO = {PNEU: (34, 35, 42), ARO: (186, 194, 208), CUBO: (70, 74, 88), CROMO: (196, 204, 218), FAROL: (255, 250, 214), LANT: (176, 22, 44), FREIO: (255, 62, 78),
+        PRETO: (30, 32, 40), SIR_R: (255, 52, 62), SIR_B: (66, 128, 255), SIR_0: (58, 34, 52), TAXI: (255, 226, 92), CAPA: (40, 43, 56), VISOR: (74, 238, 255),
+        BANCO: (52, 40, 40), GRADE: (20, 21, 28), CARGA: (164, 112, 62), PROP: (120, 240, 255), CALCA: (46, 50, 68), SOMBRA: (16, 16, 22), BRANCO: (232, 236, 244),
+        PELE: (226, 176, 140), LONA: (96, 108, 72), PLACA: (214, 220, 232), SETA: (255, 170, 40)}
+EMITE = {NEON, FAROL, FREIO, SIR_R, SIR_B, TAXI, VISOR, PROP, LANT}
+BRILHA = {PINT, PIN2, BRANCO, CROMO, CAPA, JUNTA}
 
 
-# ------------------------------------------------------------------ paleta de outfit (igual ao OTClient)
+# ------------------------------------------------------------------ paleta de outfit (igual ao OTClient; o outfit.py usa)
 def otc_color(color):
     H_STEPS, SI_VALUES = 19, 7
     if color >= H_STEPS * SI_VALUES:
@@ -57,773 +62,553 @@ def otc_color(color):
 
 
 PALETTE = [otc_color(i) for i in range(133)]
+hexc = lambda s: tuple(int(s.lstrip('#')[k:k + 2], 16) for k in (0, 2, 4))
 
 
-def pal(hexstr):
-    """índice da paleta de outfit mais próximo de uma cor (#rrggbb)."""
-    h = hexstr.lstrip('#'); c = np.array([int(h[k:k + 2], 16) for k in (0, 2, 4)], float)
-    return int(np.argmin([((np.array(p, float) - c) ** 2).sum() for p in PALETTE]))
+# ------------------------------------------------------------------ modelo
+class Modelo:
+    """voxels do veículo de frente para LESTE. U = 0 (traseira) .. L (frente), V = -W/2 (esquerda) .. +W/2 (direita, sul), Z = altura; em px."""
+
+    def __init__(s, L, W, H):
+        s.L, s.W, s.H = L, W, H
+        s.m = np.zeros((int(round(L * SS)), int(round(W * SS)), int(round(H * SS))), np.uint8)
+        X, Y, Q = s.m.shape
+        s.U = ((np.arange(X, dtype=np.float32) + .5) / SS)[:, None, None]
+        s.V = ((np.arange(Y, dtype=np.float32) + .5) / SS - W / 2)[None, :, None]
+        s.Z = ((np.arange(Q, dtype=np.float32) + .5) / SS)[None, None, :]
+        s.A = np.abs(s.V)
+
+    def poe(s, mask, mat, so=None):
+        mask = np.broadcast_to(mask, s.m.shape)
+        if so is not None: mask = mask & np.isin(s.m, so)
+        s.m[mask] = mat
+
+    def perfil(s, pts):
+        """curva suave ao longo do comprimento: [(u em px, valor), ...]"""
+        from scipy.interpolate import PchipInterpolator
+        xs, ys = zip(*pts)
+        return PchipInterpolator(xs, ys, extrapolate=True)(np.clip(s.U, xs[0], xs[-1])).astype(np.float32)
+
+    def casco(s, zc, cinto, meia, frente=0.0, tras=0.0, r=2.4, saia=1.4, mat=PINT):
+        """parte de baixo da lataria. cinto/meia = perfis; frente/tras = quanto o topo recua em relação ao para-choque; r = raio do ombro."""
+        hb, hw = s.perfil(cinto), s.perfil(meia)
+        d = np.clip((s.A - (hw - r)) / r, 0, 1); topo = hb - r * (1 - np.sqrt(1 - d * d))
+        t = np.clip((s.Z - zc) / np.maximum(hb - zc, 1), 0, 1)
+        larg = hw - saia * np.clip(1 - t * 2.6, 0, 1) ** 2
+        corpo = (s.Z >= zc) & (s.Z < topo) & (s.A <= larg) & (s.U <= s.L - frente * np.clip(t * 1.6 - .5, 0, 1)) & (s.U >= tras * np.clip(t * 1.6 - .5, 0, 1))
+        s.poe(corpo, mat)
+        s.corpo, s.hb, s.zc, s.hw = corpo, hb, zc, hw
+        s.poe((s.Z < zc) & (s.Z >= .7) & (s.A < s.W / 2 - 2.4) & (s.U > 5) & (s.U < s.L - 5), SOMBRA)            # o vão escuro embaixo do carro
+        return corpo
+
+    def cabine(s, zb, zt, tr, fr, w0, w1, teto=PINT, coroa=1.0, col=(), larg_col=1.3, vid=(.10, .84), pf=1.6, cor_col=PINT):
+        """cabine com vidros. tr/fr = (u no cinto, u no teto) da vigia e do para-brisa; w0/w1 = meia largura embaixo/em cima; col = posições u das colunas."""
+        t = (s.Z - zb) / (zt - zb); tc = np.clip(t, 0, 1)
+        ua, ub, hw = tr[0] + (tr[1] - tr[0]) * tc, fr[0] + (fr[1] - fr[0]) * tc, w0 + (w1 - w0) * tc
+        r = 2.0; d = np.clip((s.A - (hw - r)) / r, 0, 1)
+        cab = (s.Z >= zb - 1.5) & (s.Z < zt - coroa * (s.A / w1) ** 2 - r * (1 - np.sqrt(1 - d * d)) * (tc > .7)) & (s.U >= ua) & (s.U <= ub) & (s.A <= hw)
+        s.poe(cab, cor_col)
+        v0, v1 = vid; jan = cab & (t > v0) & (t < v1)
+        lado = jan & (s.A > hw - 1.4) & (s.U > ua + pf + .6) & (s.U < ub - pf - .6)
+        for c in col: lado = lado & (np.abs(s.U - c) > larg_col / 2)
+        s.poe(lado, VID)
+        s.poe(jan & (s.U > ub - 1.8) & (s.A < hw - pf), VID); s.poe(jan & (s.U < ua + 1.8) & (s.A < hw - pf), VID)
+        s.poe(cab & (t >= v1), teto)
+        s.cab, s.tcab, s.hcab, s.ua, s.ub = cab, t, hw, ua, ub
+        return cab
+
+    def roda(s, uc, r, giro, larg=5.0, raios=5, arco=1.3, teto=None, aro=ARO, fundo=PRETO):
+        """rodas dos dois lados em U = uc; giro em radianos. teto = altura máxima do recorte do para-lama."""
+        du, dz = s.U - uc, s.Z - r; d = np.sqrt(du * du + dz * dz); lado = s.A > s.W / 2 - larg
+        cx = (d <= r + arco) & (s.Z < np.minimum(teto if teto is not None else 99, s.hb - 2.2))
+        s.poe(cx & (s.A > s.W / 2 - larg - 1.5) & (s.m != NADA), fundo)
+        s.poe(cx & (s.A > s.W / 2 - .9), NADA)
+        s._disco(d, du, dz, r, giro, lado & (s.A <= s.W / 2 - .35) & (s.Z < s.hb - 1.8), raios, aro)
+
+    def _disco(s, d, du, dz, r, giro, onde, raios, aro):
+        f = np.arctan2(dz, du) + giro
+        s.poe((d <= r) & onde, PNEU)
+        aro_ = (d <= .66 * r) & onde
+        s.poe(aro_, CUBO); s.poe(aro_ & (np.cos(raios * f) > .05), aro); s.poe((d <= .2 * r) & onde, CUBO)
+        s.poe((d <= .72 * r) & (d > .6 * r) & onde, aro)
+
+    def roda_moto(s, uc, r, giro, meia=1.7, raios=3, aro=ARO, neon=False):
+        du, dz = s.U - uc, s.Z - r; d = np.sqrt(du * du + dz * dz); onde = s.A <= meia
+        s._disco(d, du, dz, r, giro, onde, raios, aro)
+        if neon: s.poe((d <= .8 * r) & (d > .62 * r) & onde, NEON)
+
+    def tubo(s, a, b, r, mat, lados=False, so=None):
+        """cilindro entre a = (u, v, z) e b; lados=True repete espelhado."""
+        for k in ((1, -1) if lados else (1,)):
+            p, q = np.array(a, float), np.array(b, float); p[1] *= k; q[1] *= k; e = q - p; n = float(e @ e) + 1e-6
+            t = np.clip(((s.U - p[0]) * e[0] + (s.V - p[1]) * e[1] + (s.Z - p[2]) * e[2]) / n, 0, 1)
+            s.poe((s.U - p[0] - t * e[0]) ** 2 + (s.V - p[1] - t * e[1]) ** 2 + (s.Z - p[2] - t * e[2]) ** 2 <= r * r, mat, so)
+
+    def bola(s, u, v, z, r, mat, ru=None, rz=None, so=None):
+        s.poe(((s.U - u) / (ru or r)) ** 2 + ((s.V - v) / r) ** 2 + ((s.Z - z) / (rz or r)) ** 2 <= 1, mat, so)
+
+    def caixa(s, u0, u1, v0, v1, z0, z1, mat, so=None):
+        s.poe((s.U >= u0) & (s.U < u1) & (s.V >= v0) & (s.V < v1) & (s.Z >= z0) & (s.Z < z1), mat, so)
+
+    # ---- detalhes comuns aos carros
+    def luzes(s, zf, zt, freio, wf=(.42, 1.0), wt=(.40, 1.0), cf=3.6, ct=3.0, barra=False):
+        """faróis e lanternas que dobram a quina (aparecem de qualquer direção). barra = filete vermelho de ponta a ponta."""
+        ext = s.corpo & (s.m != NADA); hw = s.hw
+        casca = (s.A > hw - 1.7) | (s.U > s.L - 2.6) | (s.Z > s.hb - 1.6)
+        s.poe(ext & casca & (s.U > s.L - cf) & (s.Z >= zf[0]) & (s.Z < zf[1]) & (s.A >= wf[0] * hw) & (s.A <= wf[1] * hw), FAROL)
+        casca = (s.A > hw - 1.7) | (s.U < 2.6) | (s.Z > s.hb - 1.6); mt = FREIO if freio else LANT
+        s.poe(ext & casca & (s.U < ct) & (s.Z >= zt[0]) & (s.Z < zt[1]) & (s.A >= wt[0] * hw) & (s.A <= wt[1] * hw), mt)
+        if barra: s.poe(ext & (s.U < 1.8) & (s.Z >= zt[1] - 1.2) & (s.Z < zt[1]), mt)
+
+    def filete(s, z0, z1, u0, u1, mat=NEON):
+        """linha ao longo da lateral."""
+        s.poe(s.corpo & (s.A > s.hw - 2.6) & (s.Z >= z0) & (s.Z < z1) & (s.U > u0) & (s.U < u1), mat, (PINT, PIN2, PRETO, JUNTA, BRANCO))
+
+    def portas(s, us, z0, z1, mac=None):
+        """vincos das portas e as maçanetas."""
+        for u in us: s.poe(s.corpo & (s.A > s.hw - 1.4) & (np.abs(s.U - u) < .45) & (s.Z > z0) & (s.Z < z1), JUNTA, (PINT, PIN2, BRANCO))
+        for u in mac or (): s.poe(s.corpo & (s.A > s.hw - 1.2) & (np.abs(s.U - u) < 1.2) & (np.abs(s.Z - z1 + 2.2) < .5), CROMO, (PINT, PIN2, BRANCO))
+
+    def espelhos(s, u, v, z):
+        for k in (1, -1): s.caixa(u - 1.0, u + 1.0, *sorted((k * v, k * (v + 2.6))), z, z + 1.9, PRETO)
+
+    def capo(s, u0, u1, larg, z=None):
+        """vincos do capô."""
+        for k in (1, -1):
+            s.poe(s.corpo & (np.abs(s.V - k * larg) < .5) & (s.U > u0) & (s.U < u1) & (s.Z > s.hb - 1.4), JUNTA, (PINT, PIN2))
 
 
-# ------------------------------------------------------------------ grade de voxels
-class Grid:
-    """Modelo virado para leste (+u = frente). U, V, Z em pixels do jogo (float); u = U/L (0 traseira .. 1 frente),
-    vc = distância ao eixo central normalizada (0 centro .. 1 lateral)."""
-
-    def __init__(self, L, W, H):
-        self.L, self.W, self.H = L, W, H
-        self.m = np.zeros((int(round(L * SS)), int(round(W * SS)), int(round(H * SS))), np.uint8)
-        X, Y, Zn = self.m.shape
-        self.U = (np.arange(X, dtype=np.float32)[:, None, None] + 0.5) / SS
-        self.V = (np.arange(Y, dtype=np.float32)[None, :, None] + 0.5) / SS
-        self.Z = (np.arange(Zn, dtype=np.float32)[None, None, :] + 0.5) / SS
-        self.u = self.U / L
-        self.vc = np.abs(self.V - W / 2) / (W / 2)
-        self.right = self.V > W / 2          # lado direito do veículo (+v)
-
-    def put(self, mask, mat, where=None):
-        mask = np.broadcast_to(mask, self.m.shape)
-        if where is not None:
-            mask = mask & np.isin(self.m, where)
-        self.m[mask] = mat
-
-    def wheel(self, uc, r, theta, tw=0.3, spokes=3, gap=0.7, carve=True, inner=0.55, top=None):
-        """roda nos dois lados, centro em U=uc (px), raio r; theta = rotação (rad, negativa andando para a frente).
-        top = altura máxima da caixa de roda (deixa o para-lama inteiro por cima, sem faixa preta vista do alto)."""
-        du = self.U - uc; dz = self.Z - r
-        d = np.sqrt(du ** 2 + dz ** 2)
-        side = self.vc > 1 - tw
-        if carve:   # caixa de roda: abre a lataria e escurece o fundo
-            well = (d <= r + gap) & (self.m != EMPTY)
-            if top is not None:
-                well = well & (self.Z < top)
-            self.put(well & (self.vc > inner), EMPTY)
-            self.put(well & (self.vc <= inner), DARK)
-        phi = np.arctan2(dz, du)
-        self.put((d <= r) & side, TIRE)
-        notch = (d > 0.78 * r) & (np.mod(phi - theta, 2 * math.pi / 10) < 0.2)
-        self.put((d <= r) & side & notch, HUB)
-        rim = (d <= 0.64 * r) & side
-        spoke = np.cos(spokes * (phi - theta)) > 0.3
-        self.put(rim & spoke, RIM)
-        self.put(rim & ~spoke, HUB)
-        self.put((d <= 0.24 * r) & side, CHROME)
-
-    def bike_wheel(self, uc, r, theta, half_w=1.5, spokes=3):
-        """roda de moto: pneu estreito no eixo central (meia largura half_w px)."""
-        du = self.U - uc; dz = self.Z - r
-        d = np.sqrt(du ** 2 + dz ** 2)
-        dv = np.abs(self.V - self.W / 2)
-        side = dv <= half_w
-        phi = np.arctan2(dz, du)
-        self.put((d <= r) & side, TIRE)
-        notch = (d > 0.78 * r) & (np.mod(phi - theta, 2 * math.pi / 10) < 0.2)
-        self.put((d <= r) & side & notch, HUB)
-        rim = (d <= 0.66 * r) & side
-        spoke = np.cos(spokes * (phi - theta)) > 0.3
-        self.put(rim & spoke, RIM)
-        self.put(rim & ~spoke, HUB)
-        self.put((d <= 0.24 * r) & (dv <= half_w + 0.5), CHROME)
+GIRO = lambda f: 0.0 if f == 0 else (f - 1) * (2 * math.pi / 5) / 3 + .2
 
 
-def _profile(u, pts):
-    """interpolação linear de um perfil [(u, valor), ...]."""
-    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-    return np.interp(u, xs, ys).astype(np.float32)
-
-
-def car_body(g, clear, belt_pts, roof, cab, wf, wr, half_pts=None, tumble=0.22, cw0=0.86, roof_mat=PAINT, pillars=True):
-    """lataria + cabine. belt_pts: perfil da altura da lataria ao longo de u; cab=(u0,u1) cabine; wf/wr = fração
-    do comprimento ocupada pelo para-brisa / vigia traseira (inclinação)."""
-    u, vc, Z = g.u, g.vc, g.Z
-    hb = _profile(u, belt_pts) - 1.4 * vc ** 6
-    half = _profile(u, half_pts or [(0, 0.86), (0.05, 1), (0.93, 1), (1, 0.82)])
-    body = (Z >= clear) & (Z < hb) & (vc <= half)
-    g.put(body, PAINT)
-    c0, c1 = cab
-    belt = _profile(u, belt_pts)
-    r = np.full(u.shape, roof, np.float32)
-    r = np.where(u > c1 - wf, roof - (roof - belt) * (u - (c1 - wf)) / wf, r)
-    r = np.where(u < c0 + wr, roof - (roof - belt) * ((c0 + wr) - u) / wr, r)
-    frac = np.clip((Z - belt) / np.maximum(roof - belt, 1e-3), 0, 1)
-    cw = cw0 - tumble * frac
-    cabin = (u >= c0) & (u <= c1) & (Z >= hb - 0.6) & (Z < r) & (vc <= cw)
-    g.put(cabin, GLASS)
-    flat = (u >= c0 + wr) & (u <= c1 - wf)
-    g.put(cabin & flat & (Z >= r - 1.1), roof_mat)                                         # teto só na parte plana
-    g.put(cabin & (Z >= r - 1.1) & (vc > cw - 0.1), roof_mat)                              # calha do teto (contorno)
-    if pillars:
-        edge = vc > cw - 0.12
-        g.put(cabin & edge & (np.abs(u - (c1 - wf * 0.5)) < 0.7 / g.L), PAINT)            # coluna A (fina)
-        g.put(cabin & edge & (u < c0 + wr * 0.7), PAINT)                                   # coluna C
-        bp = (c0 + wr + c1 - wf) / 2
-        g.put(cabin & (np.abs(u - bp) < 0.6 / g.L) & (vc > cw - 0.25), PAINT2)             # coluna B
-    return body, hb, belt
-
-
-def car_lights(g, body, clear, head_z, tail_z, head_w=(0.40, 0.92), tail_full=True):
-    u, vc, Z = g.u, g.vc, g.Z
-    nose = u > 1 - 1.4 / g.L
-    g.put(body & nose & (Z >= head_z[0]) & (Z < head_z[1]) & (vc >= head_w[0]) & (vc <= head_w[1]), HEAD)
-    g.put(body & nose & (Z >= clear) & (Z < clear + 1.4) & (vc < 0.7), GRILLE)
-    tail = u < 1.3 / g.L
-    g.put(body & tail & (Z >= tail_z[0]) & (Z < tail_z[1]) & (vc <= (0.95 if tail_full else 0.9)) &
-          ((vc >= 0.35) if not tail_full else True), TAIL)
-
-
-def neon_sill(g, body, clear):
-    g.put(body & (g.vc > 0.88) & (g.Z < clear + 1.1) & (g.u > 0.04) & (g.u < 0.96), NEONM, where=[PAINT])
-
-
-def door_seam(g, body, clear, belt, at):
-    g.put(body & (g.vc > 0.9) & (np.abs(g.u - at) < 0.45 / g.L) & (g.Z > clear + 1.4) & (g.Z < belt - 0.8),
-          DARK, where=[PAINT, PAINT2])
-
-
-# ------------------------------------------------------------------ modelos
-def wheels(g, belt_pts, us, r, theta, lip=1.3, **kw):
-    """rodas nas posições us (fração do comprimento); a caixa de roda para 'lip' px abaixo da linha da lataria."""
-    for uu in us:
-        g.wheel(uu * g.L, r, theta, top=float(np.interp(uu, [p[0] for p in belt_pts], [p[1] for p in belt_pts])) - lip,
-                **kw)
-
-
-def m_sedan(theta=0.0, variant='sedan', lbar=(1, 1)):
-    g = Grid(58, 26, 27 if variant == 'taxi' else 25)
-    clear = 2.6
-    roof = 19.8
-    belt_pts = [(0, 9.4), (0.04, 11.8), (0.66, 12.2), (0.95, 10.8), (1, 9.0)]
-    body, hb, belt = car_body(g, clear, belt_pts, roof, (0.27, 0.69), 0.15, 0.10)
-    wheels(g, belt_pts, (0.2, 0.8), 4.7, theta)
-    car_lights(g, body, clear, (7.0, 9.0), (9.0, 10.8))
-    neon_sill(g, body, clear)
-    door_seam(g, body, clear, 12, 0.48)
-    if variant == 'taxi':
-        sign = (np.abs(g.u - 0.5) < 2.4 / g.L) & (g.vc < 0.42) & (g.Z >= roof) & (g.Z < roof + 2.6)
-        g.put(sign, SIGN)
-        g.put(sign & (g.Z < roof + 0.7), DARK)
-        chk = ((g.U // 2).astype(int) % 2 == 0)
-        g.put(body & chk & (g.vc > 0.84) & (g.Z >= 9.4) & (g.Z < 10.8) & (g.u > 0.08) & (g.u < 0.92), PAINT2,
-              where=[PAINT])
-    if variant == 'viatura':
-        bar = (np.abs(g.u - 0.5) < 2.6 / g.L) & (g.vc < 0.74) & (g.Z >= roof) & (g.Z < roof + 1.8)
-        g.put(bar & ~g.right, LBAR_R if lbar[0] else DARK)
-        g.put(bar & g.right, LBAR_B if lbar[1] else DARK)
-        g.put(bar & (g.vc < 0.1), DARK)
-        g.put(body & (g.u > 0.29) & (g.u < 0.62) & (g.vc > 0.72) & (g.Z > clear + 1.3) & (g.Z < 11.2), PAINT2,
-              where=[PAINT])
-        g.put(body & (g.u > 1 - 1.2 / g.L) & (g.Z >= clear + 0.4) & (g.Z < 6.4) & (g.vc < 0.8), DARK)   # para-choque
+def m_sedan(f=0, tipo='sedan'):
+    g = Modelo(60, 29, 27 if tipo != 'sedan' else 23); L = 60
+    g.casco(3.2, [(0, 11.6), (3, 13.0), (16, 13.4), (42, 12.9), (54, 11.6), (60, 9.6)], [(0, 11.4), (3, 13.6), (8, 14.4), (50, 14.4), (57, 13.2), (60, 10.8)], 1.6, 1.2)
+    g.cabine(12.8, 21.6, (8.5, 15.5), (43.5, 34.5), 12.9, 10.2, col=(26.5,), teto=PINT)
+    g.poe(g.corpo & (g.Z < 5.4), PRETO, (PINT,))                                                          # saia e para-choques
+    for u in (12.2, 47.6): g.roda(u, 6.0, GIRO(f), teto=11.4)
+    g.luzes((8.0, 10.4), (9.2, 12.0), f == 0, barra=True)
+    g.poe(g.corpo & (g.U > L - 1.6) & (g.A < 5.4) & (g.Z > 5.6) & (g.Z < 9.0), GRADE); g.poe(g.corpo & (g.U < 1.4) & (g.A < 3.2) & (g.Z > 6.4) & (g.Z < 8.8), PLACA)
+    g.portas((18.5, 27.0, 39.0), 5.6, 12.4, (23.0, 32.0)); g.espelhos(38.6, 12.6, 13.2); g.capo(44, 57, 8.6)
+    g.filete(5.6, 6.7, 17, 42)
+    if tipo == 'taxi':
+        for i in range(12):
+            for j in range(2):
+                if (i + j) % 2: g.filete(8.6 + 1.5 * j, 10.1 + 1.5 * j, 17.5 + 2 * i, 19.5 + 2 * i, PIN2)
+        g.caixa(22.4, 27.6, -6, 6, 21, 25.4, TAXI); g.caixa(22.0, 28.0, -6.4, 6.4, 20.8, 22.0, PRETO)
+        for v in (-4, -1.4, 1.2, 3.8): g.caixa(22, 28, v - .5, v + .5, 22.8, 24.6, PRETO, (TAXI,))
+    if tipo == 'viatura':
+        g.poe(g.corpo & (g.A > g.hw - 2.6) & (g.U > 18.5) & (g.U < 39.0) & (g.Z > 6.6), BRANCO, (PINT, JUNTA))
+        g.poe(g.cab & (g.tcab >= .84), BRANCO, (PINT,)); g.portas((27.0,), 5.6, 12.4); g.filete(9.0, 10.4, 19.5, 38, SIR_B)
+        on = [(1, 1), (1, 0), (0, 1), (1, 0)][f]
+        g.caixa(22.0, 27.0, -9, -1, 21, 24.2, SIR_R if on[0] else SIR_0); g.caixa(22.0, 27.0, 1, 9, 21, 24.2, SIR_B if on[1] else SIR_0); g.caixa(21.6, 27.4, -1, 1, 21, 24.0, BRANCO)
+        g.caixa(59, 60, -9, 9, 4, 9.6, PRETO); g.caixa(59, 60, -7, 7, 6.2, 7.0, CROMO)
     return g
 
 
-def m_hatch(theta=0.0):
-    g = Grid(46, 24, 24)
-    clear = 2.6
-    belt_pts = [(0, 9.8), (0.03, 11.4), (0.72, 11.6), (0.95, 10.2), (1, 8.8)]
-    body, hb, belt = car_body(g, clear, belt_pts, 20.2, (0.05, 0.74), 0.20, 0.06,
-                              half_pts=[(0, 0.9), (0.04, 1), (0.92, 1), (1, 0.84)], roof_mat=PAINT2)
-    wheels(g, belt_pts, (0.19, 0.81), 4.4, theta)
-    car_lights(g, body, clear, (6.8, 8.6), (9.0, 12.6), tail_full=False)
-    neon_sill(g, body, clear)
-    door_seam(g, body, clear, 11.6, 0.5)
+def m_hatch(f=0):
+    g = Modelo(52, 28, 25); L = 52
+    g.casco(3.2, [(0, 12.0), (3, 13.8), (30, 13.6), (44, 12.6), (52, 9.8)], [(0, 11.6), (3, 13.4), (8, 14.0), (44, 14.0), (50, 12.6), (52, 10.4)], 1.8, .6)
+    g.cabine(13.2, 23.0, (2.0, 6.0), (39.0, 28.5), 12.6, 10.0, teto=PIN2, col=(20.0,))
+    g.poe(g.corpo & (g.Z < 5.4), PRETO, (PINT,))
+    for u in (10.6, 41.4): g.roda(u, 5.9, GIRO(f), teto=11.4)
+    g.luzes((8.4, 11.4), (9.6, 14.6), f == 0, wt=(.62, 1.0), wf=(.5, 1.0))
+    g.poe(g.corpo & (g.U > L - 1.6) & (g.A < 5) & (g.Z > 5.6) & (g.Z < 8.0), GRADE); g.poe(g.corpo & (g.U < 1.4) & (g.A < 3.2) & (g.Z > 6.4) & (g.Z < 8.8), PLACA)
+    g.portas((17.0, 34.0), 5.6, 12.8, (21.0,)); g.espelhos(33.4, 12.2, 13.6); g.capo(39, 49, 8.0)
+    g.filete(5.6, 6.7, 16, 36); g.caixa(3.5, 6.5, -7.5, 7.5, 22.4, 23.6, PRETO)                             # aerofólio do teto
     return g
 
 
-def m_sport(theta=0.0):
-    g = Grid(62, 28, 19)
-    clear = 2.2
-    belt_pts = [(0, 9.8), (0.04, 10.8), (0.62, 10.6), (0.86, 10.0), (0.98, 7.6), (1, 6.8)]
-    body, hb, belt = car_body(g, clear, belt_pts, 16.2, (0.30, 0.63), 0.17, 0.12,
-                              half_pts=[(0, 0.9), (0.05, 1), (0.9, 0.96), (1, 0.78)], tumble=0.26, cw0=0.8)
-    lip = (g.u < 0.06) & (g.Z >= 10.4) & (g.Z < 12.0) & (g.vc < 0.92)             # spoiler integrado (ducktail)
-    g.put(lip, PAINT2)
-    wheels(g, belt_pts, (0.19, 0.79), 4.7, theta, lip=1.0)
-    car_lights(g, body, clear, (6.0, 7.2), (8.4, 9.8))
-    neon_sill(g, body, clear)
-    g.put(body & (g.vc > 0.9) & (np.abs(g.u - 0.31) < 2.0 / g.L) & (g.Z > clear + 1.6) & (g.Z < 8.0), DARK,
-          where=[PAINT])                                                                 # entrada de ar lateral
-    door_seam(g, body, clear, 10, 0.5)
+def m_esportivo(f=0):
+    g = Modelo(61, 30, 21); L = 61
+    g.casco(2.4, [(0, 11.8), (4, 12.8), (12, 13.0), (24, 11.2), (38, 10.6), (48, 11.4), (55, 9.6), (61, 6.8)], [(0, 12.4), (4, 14.6), (10, 15.0), (30, 14.0), (48, 14.8), (57, 13.0), (61, 9.6)], 2.6, .8, r=3.0)
+    g.cabine(10.8, 18.6, (10.5, 21.0), (45.0, 32.5), 12.0, 8.8, teto=PINT, cor_col=PRETO, coroa=1.2)
+    g.poe(g.corpo & (g.Z < 4.4), PRETO, (PINT,))
+    g.poe((g.A < 5.2) & (g.A > 2.0) & (g.m == PINT) & (g.Z > 7.6), PIN2)                                    # duas faixas de corrida
+    for u in (12.0, 48.6): g.roda(u, 6.0, GIRO(f), teto=10.2, larg=5.6)
+    g.luzes((6.2, 8.2), (8.4, 10.6), f == 0, wf=(.5, 1.0), cf=5.4, barra=True)
+    for k in (1, -1): g.caixa(3.0, 5.0, *sorted((k * 9.4, k * 10.8)), 11.5, 15.4, PRETO)
+    g.caixa(1.2, 6.4, -13.2, 13.2, 15.0, 16.4, PINT); g.caixa(1.0, 6.8, -14.2, -12.8, 13.6, 17.0, PRETO); g.caixa(1.0, 6.8, 12.8, 14.2, 13.6, 17.0, PRETO)      # aerofólio
+    g.poe(g.corpo & (g.A > g.hw - 1.8) & (np.abs(g.U - 20.5) < 2.4) & (g.Z > 5.6) & (g.Z < 10.0), GRADE, (PINT,))                                        # entrada de ar
+    g.poe(g.corpo & (g.U > L - 1.8) & (g.A < 8) & (g.Z > 3.4) & (g.Z < 5.8), GRADE); g.portas((23.4, 39.5), 4.8, 10.6, (27.0,)); g.espelhos(39.2, 12.4, 11.4)
+    g.filete(4.6, 5.7, 18.5, 41)
     return g
 
 
-def m_super(theta=0.0):
-    g = Grid(68, 30, 17)
-    clear = 2.0
-    belt_pts = [(0, 9.4), (0.05, 10.0), (0.6, 9.8), (0.86, 9.4), (0.98, 6.6), (1, 5.8)]
-    body, hb, belt = car_body(g, clear, belt_pts, 14.6, (0.33, 0.67), 0.2, 0.18,
-                              half_pts=[(0, 0.94), (0.06, 1), (0.6, 0.97), (0.9, 0.86), (1, 0.7)],
-                              tumble=0.3, cw0=0.72, roof_mat=PAINT2, pillars=False)
-    wheels(g, belt_pts, (0.2, 0.78), 4.6, theta, lip=0.9, spokes=5)
-    car_lights(g, body, clear, (5.0, 6.2), (7.0, 8.6))
-    g.put(body & (g.u < 1.3 / g.L) & (g.Z < clear + 1.6), DARK)                          # difusor
-    neon_sill(g, body, clear)
-    g.put(body & (g.vc > 0.9) & (np.abs(g.u - 0.3) < 2.4 / g.L) & (g.Z > clear + 1.2) & (g.Z < 7.6), DARK, where=[PAINT])
+def m_super(f=0):
+    g = Modelo(62, 31, 19); L = 62
+    g.casco(2.2, [(0, 11.8), (5, 12.6), (13, 12.8), (26, 10.6), (39, 9.6), (49, 10.6), (57, 8.4), (62, 5.6)], [(0, 13.0), (4, 15.0), (12, 15.5), (32, 13.8), (50, 15.0), (58, 12.6), (62, 8.0)], 3.0, .4, r=3.2)
+    g.cabine(10.0, 17.0, (15.0, 27.0), (50.0, 37.0), 11.6, 7.6, teto=VID, cor_col=PIN2, coroa=1.6, pf=1.2)
+    g.poe(g.corpo & (g.Z < 4.0), PRETO, (PINT,))
+    for i in range(4): g.poe(g.corpo & (np.abs(g.U - 6.0 - 3.0 * i) < .8) & (g.A < 7.0) & (g.Z > 8), PRETO, (PINT,))                                         # grelha do motor
+    g.poe(g.corpo & (g.U > 44) & (np.abs(g.A - (g.U - 44) * .32 - 2.0) < .7) & (g.Z > 5.5), PIN2, (PINT,))                                                     # V no capô
+    for u in (12.4, 49.4): g.roda(u, 6.0, GIRO(f), teto=9.8, larg=5.8, aro=NEON)
+    g.luzes((5.4, 7.0), (8.6, 10.4), f == 0, wf=(.55, 1.0), cf=6.0, barra=True)
+    g.poe(g.corpo & (g.A > g.hw - 2.0) & (np.abs(g.U - 22.0) < 3.0) & (g.Z > 5.2) & (g.Z < 9.6), GRADE, (PINT,))
+    g.caixa(0, 2.2, -14, 14, 11.6, 13.0, PIN2); g.poe(g.corpo & (g.U < 1.4) & (g.A < 11) & (g.Z < 5.2), GRADE); g.portas((27.0, 43.0), 4.6, 9.8)
+    g.filete(4.2, 5.4, 18.5, 42); g.poe(g.corpo & (g.U > L - 3.4) & (g.Z >= 2.6) & (g.Z < 3.6), NEON)
     return g
 
 
-def m_van(theta=0.0):
-    g = Grid(60, 27, 29)
-    u, vc, Z = g.u, g.vc, g.Z
-    clear = 3.0
-    top = _profile(u, [(0, 24.5), (0.02, 25.5), (0.78, 25.5), (0.9, 14.0), (0.97, 12.0), (1, 10.0)]) - 1.6 * vc ** 8
-    half = _profile(u, [(0, 0.94), (0.03, 1), (0.95, 1), (1, 0.86)])
-    body = (Z >= clear) & (Z < top) & (vc <= half)
-    g.put(body, PAINT)
-    wind = body & (u > 0.79) & (u < 0.9) & (Z > 13.0) & (vc < 0.86)                    # para-brisa
-    g.put(wind & (Z > top - 1.4), GLASS)
-    g.put(body & (u > 0.80) & (u < 0.91) & (Z > top - 1.6) & (Z > 12.5) & (vc < 0.84), GLASS)
-    g.put(body & (u > 0.68) & (u < 0.8) & (Z > 14.5) & (Z < 22.0) & (vc > 0.9), GLASS)   # janela da cabine
-    g.put(body & (u > 0.05) & (u < 0.66) & (Z >= 10.5) & (Z < 12.5) & (vc > 0.86), PAINT2)   # faixa lateral
-    g.put(body & (Z > 24.0) & (u < 0.78), PAINT2)                                         # teto
-    for uc in (0.17 * g.L, 0.83 * g.L):
-        g.wheel(uc, 4.8, theta, top=11.6)
-    nose = u > 1 - 1.4 / g.L
-    g.put(body & nose & (Z >= 6.4) & (Z < 8.6) & (vc >= 0.4) & (vc <= 0.92), HEAD)
-    g.put(body & nose & (Z >= clear) & (Z < clear + 1.6) & (vc < 0.7), GRILLE)
-    tail = u < 1.3 / g.L
-    g.put(body & tail & (vc > 0.72) & (Z >= 8.0) & (Z < 16.0), TAIL)
-    g.put(body & tail & (vc < 0.06) & (Z > clear + 1) & (Z < 23.5), DARK)                # porta traseira
-    neon_sill(g, body, clear)
-    door_seam(g, body, clear, 22, 0.67)
+def m_van(f=0):
+    g = Modelo(63, 29, 32); L = 63
+    g.casco(3.4, [(0, 28.6), (2, 29.8), (43, 29.8), (47, 28.0), (55, 15.6), (58, 14.0), (63, 11.0)], [(0, 13.2), (2, 14.2), (8, 14.4), (56, 14.2), (61, 12.8), (63, 10.8)], 1.0, 0, r=2.6)
+    top = g.hb
+    g.poe(g.corpo & (g.Z < 5.8), PRETO, (PINT,))
+    g.poe(g.corpo & (g.U > 46.2) & (g.U < 55.4) & (g.Z > top - 2.0) & (g.A < 11.2), VID)                      # para-brisa
+    g.poe(g.corpo & (g.A > g.hw - 1.6) & (g.U > 40.0) & (g.U < 52.4) & (g.Z > 16.0) & (g.Z < 25.0) & (g.Z < top - 2.6), VID)      # janela da cabine
+    g.poe(g.corpo & (g.A > g.hw - 1.6) & (g.U > 3) & (g.U < 38.5) & (g.Z > 10.6) & (g.Z < 13.4), PIN2)        # faixa da empresa
+    g.poe(g.corpo & (g.A > g.hw - 1.6) & (g.Z > 16.6) & (g.Z < 25.4) & (((g.U - 14) / 5.0) ** 2 + ((g.Z - 21) / 4.2) ** 2 < 1), PIN2)
+    g.poe(g.corpo & (g.A > g.hw - 1.6) & (((g.U - 14) / 3.0) ** 2 + ((g.Z - 21) / 2.4) ** 2 < 1), PINT, (PIN2,))
+    g.poe(g.corpo & (g.A > g.hw - 1.6) & (g.U > 21.5) & (g.U < 35) & (np.abs(g.Z - 22.6) < 1.1), PIN2); g.poe(g.corpo & (g.A > g.hw - 1.6) & (g.U > 21.5) & (g.U < 31) & (np.abs(g.Z - 19.2) < .9), PIN2)
+    for u in (12.0, 51.0): g.roda(u, 6.2, GIRO(f), teto=12.0)
+    g.luzes((8.2, 11.0), (11.0, 18.0), f == 0, wt=(.8, 1.0), ct=2.0)
+    g.poe(g.corpo & (g.U > L - 1.6) & (g.A < 8) & (g.Z > 5.8) & (g.Z < 7.8), GRADE); g.poe(g.corpo & (g.U < 1.2) & (g.A < .5) & (g.Z > 6), JUNTA); g.poe(g.corpo & (g.U < 1.4) & (g.A < 9) & (g.A > 2) & (g.Z > 18) & (g.Z < 25), VID)
+    g.portas((20.0, 39.2, 50.6), 6.0, 27.0, (37.0, 42.0)); g.espelhos(51.0, 13.4, 17.0)
+    g.caixa(8, 20, -7, 7, 29.4, 31.4, PRETO); g.caixa(9, 19, -6, 6, 31.0, 31.8, CROMO)                        # refrigeração no teto
+    g.filete(6.0, 7.1, 18.5, 44)
     return g
 
 
-def m_pickup(theta=0.0):
-    g = Grid(64, 28, 24)
-    u, vc, Z = g.u, g.vc, g.Z
-    clear = 3.6
-    belt_pts = [(0, 11.6), (0.03, 12.6), (0.78, 13.0), (0.96, 11.6), (1, 10.0)]
-    body, hb, belt = car_body(g, clear, belt_pts, 21.0, (0.44, 0.79), 0.12, 0.05, roof_mat=PAINT)
-    bed = (u > 0.035) & (u < 0.43) & (vc < 0.80) & (Z > clear + 3.0)                     # caçamba aberta
-    g.put(bed & (g.m == PAINT), EMPTY)
-    g.put((u > 0.03) & (u < 0.435) & (vc < 0.82) & (Z > clear + 2.2) & (Z <= clear + 3.0), DARK)
-    crate = (u > 0.08) & (u < 0.22) & (vc < 0.6) & (Z > clear + 3.0) & (Z < 16.0)
-    g.put(crate, CARGO)
-    g.put(crate & (np.abs(g.U - 0.15 * g.L) < 0.4), DARK)
-    g.put((np.abs(u - 0.415) < 0.6 / g.L) & (vc < 0.86) & (Z > 12.0) & (Z < 19.0) & ((vc > 0.7) | (Z > 18.0)), DARK)   # santo-antônio
-    wheels(g, belt_pts, (0.18, 0.82), 5.4, theta, spokes=5, lip=1.6)
-    car_lights(g, body, clear, (8.0, 10.2), (9.4, 12.4), tail_full=False)
-    neon_sill(g, body, clear)
-    door_seam(g, body, clear, 13, 0.6)
+def m_picape(f=0):
+    g = Modelo(63, 30, 27); L = 63
+    g.casco(4.8, [(0, 14.2), (3, 15.2), (46, 15.2), (57, 14.0), (63, 11.4)], [(0, 13.4), (3, 14.6), (8, 15.0), (56, 14.8), (61, 13.2), (63, 11.4)], 1.4, .2, r=2.0)
+    g.cabine(14.8, 25.4, (24.0, 26.5), (48.0, 40.0), 13.2, 10.8, teto=PINT, col=(36.0,), pf=1.6)
+    cac = (g.U > 3.0) & (g.U < 23.0) & (g.A < 11.8)
+    g.poe(cac & (g.Z > 8.4), NADA, (PINT,)); g.poe(cac & (g.Z > 7.2) & (g.Z <= 8.4), PRETO)
+    g.poe(g.corpo & (g.Z < 7.0), PRETO, (PINT,))
+    g.caixa(5.0, 13.5, -9.5, 0.5, 8.4, 17.0, CARGA); g.caixa(5.0, 13.5, -5.0, -4.0, 8.4, 17.2, PRETO); g.caixa(14.6, 21.0, -9.0, 2.0, 8.4, 13.4, CROMO)
+    g.bola(9, 6.2, 11.4, 3.4, PNEU); g.tubo((16, 6.5, 9.5), (21.5, 6.5, 9.5), 1.6, SIR_R)
+    g.tubo((22.8, 11.8, 15), (22.8, 11.8, 24.0), .9, CROMO, True); g.tubo((22.8, -11.8, 24.0), (22.8, 11.8, 24.0), .9, CROMO)      # santo-antônio
+    for v in (-7.5, -2.5, 2.5, 7.5): g.caixa(38.0, 40.4, v - 1.5, v + 1.5, 25, 26.8, FAROL)                                        # faróis de milha
+    for u in (12.6, 50.2): g.roda(u, 7.2, GIRO(f), teto=14.2, larg=5.6, arco=1.7)
+    g.luzes((9.6, 12.6), (10.4, 14.4), f == 0, wt=(.8, 1.0), ct=2.2)
+    g.poe(g.corpo & (g.U > L - 1.6) & (g.A < 8) & (g.Z > 7.0) & (g.Z < 11.6), GRADE); g.caixa(62, 63, -12, 12, 6.0, 8.4, CROMO)
+    g.portas((25.4, 45.0), 7.6, 14.4, (29.0, 38.0)); g.espelhos(43.4, 13.0, 15.4); g.capo(48, 60, 8.0); g.filete(7.2, 8.3, 20.5, 42)
     return g
 
 
-def m_spinner(frame=0):
-    """viatura voadora: sem rodas, propulsores nos cantos, giroflex alternando."""
-    g = Grid(60, 26, 22)
-    clear = 3.2
-    body, hb, belt = car_body(g, clear, [(0, 9.0), (0.05, 10.6), (0.62, 10.6), (0.95, 8.4), (1, 6.8)], 17.6,
-                              (0.28, 0.66), 0.16, 0.12, half_pts=[(0, 0.8), (0.06, 1), (0.9, 0.95), (1, 0.74)],
-                              tumble=0.25, cw0=0.82)
-    u, vc, Z = g.u, g.vc, g.Z
-    g.put(body & (Z >= 7.0) & (Z < 8.4) & (vc > 0.8), PAINT2)                            # faixa da polícia
-    on = frame % 2
-    for uc in (0.16, 0.84):                                                               # propulsores
-        pod = (np.abs(u - uc) < 4.0 / g.L) & (vc > 0.62) & (Z < clear + 2.2)
-        g.put(pod, DARK)
-        g.put(pod & (Z < 1.2 + on * 0.6), THRUST)
-        g.put(pod & (vc > 0.94) & (Z < clear + 1.4), THRUST)
-    bar = (np.abs(u - 0.47) < 2.6 / g.L) & (vc < 0.74) & (Z >= 17.6) & (Z < 19.2)
-    g.put(bar & ~g.right, LBAR_R if on == 0 else DARK)
-    g.put(bar & g.right, LBAR_B if on == 1 else DARK)
-    g.put(bar & (vc < 0.1), DARK)
-    fin = (u > 0.04) & (u < 0.2) & (Z >= 9.5) & (Z < 12.5) & (vc > 0.9)
-    g.put(fin, PAINT2)
-    car_lights(g, body, clear, (6.0, 7.6), (8.0, 9.6))
+def m_spinner(f=0):
+    """viatura voadora: bolha de vidro na frente, propulsores nos quatro cantos, giroflex alternando."""
+    g = Modelo(64, 32, 26); L = 64
+    g.casco(5.4, [(0, 12.4), (4, 14.6), (20, 15.6), (40, 13.8), (54, 11.4), (64, 8.6)], [(0, 9.6), (5, 12.2), (14, 12.6), (44, 12.4), (56, 10.6), (64, 6.2)], 3.0, 1.0, r=3.4)
+    g.m[(g.m == SOMBRA)] = NADA
+    g.cabine(13.6, 21.6, (18.0, 25.0), (55.0, 42.0), 10.6, 7.6, teto=PINT, coroa=2.0, cor_col=PIN2, col=(38.0,), pf=1.2)
+    g.filete(9.0, 10.6, 8, 52, PIN2); g.filete(6.4, 7.4, 16, 46)
+    on = f % 2
+    for u in (12.0, 50.0):                                                                          # nacelas: casco, boca acesa e o jato embaixo
+        for k in (1, -1):
+            g.poe(((g.U - u) / 8.0) ** 2 + ((g.V - k * 12.2) / 3.8) ** 2 + ((g.Z - 8.4) / 4.4) ** 2 <= 1, PINT)
+            g.poe((((g.U - u) / 8.0) ** 2 + ((g.V - k * 12.2) / 3.8) ** 2 + ((g.Z - 8.4) / 4.4) ** 2 <= 1) & (np.abs(g.Z - 8.6) < .8), PRETO)
+            g.poe((((g.U - u) / 5.4) ** 2 + ((g.V - k * 12.2) / 2.8) ** 2 <= 1) & (g.Z > 3.0 - on * .8) & (g.Z < 5.0), PROP)
+    g.caixa(23.0, 27.6, -8, -1, 21, 23.6, SIR_R if not on else SIR_0); g.caixa(23.0, 27.6, 1, 8, 21, 23.6, SIR_B if on else SIR_0); g.caixa(22.6, 28.0, -1, 1, 21, 23.4, PRETO)
+    for k in (1, -1): g.poe((np.abs(g.V - k * (9.0 + (6 - g.U) * .2)) < .9) & (g.U > 0) & (g.U < 10) & (g.Z > 12) & (g.Z < 22 - g.U * .8), PIN2)      # aletas
+    g.luzes((8.0, 10.0), (9.6, 12.0), True, wf=(.3, 1.0), cf=4.6, barra=True)
+    g.poe(g.corpo & (g.U > L - 1.6) & (g.A < 4) & (g.Z > 6) & (g.Z < 8), GRADE)
     return g
 
 
-def _limb(g, a, b, rad, mat, vsel):
-    """cilindro entre os pontos a=(u,z) e b=(u,z) em px, restrito às colunas vsel."""
-    (ua, za), (ub, zb) = a, b
-    du, dz = ub - ua, zb - za
-    L2 = du * du + dz * dz + 1e-6
-    t = np.clip(((g.U - ua) * du + (g.Z - za) * dz) / L2, 0, 1)
-    d2 = (g.U - (ua + t * du)) ** 2 + (g.Z - (za + t * dz)) ** 2
-    g.put((d2 <= rad * rad) & vsel, mat)
+def _piloto(g, quadril, ombro, cab, maos, joelho, pe, passageiro=False):
+    g.tubo((quadril[0], 1.6, quadril[1]), (joelho[0], 3.2, joelho[1]), 1.7, CALCA, True); g.tubo((joelho[0], 3.2, joelho[1]), (pe[0], 2.8, pe[1]), 1.4, CALCA, True); g.tubo((pe[0] - .6, 2.8, pe[1] - .6), (pe[0] + 2.0, 2.8, pe[1] - .6), 1.2, PRETO, True)
+    g.tubo((quadril[0], 0, quadril[1]), (ombro[0], 0, ombro[1]), 3.0, JAQ); g.tubo((ombro[0] - .4, -2.6, ombro[1]), (ombro[0] - .4, 2.6, ombro[1]), 2.0, JAQ)
+    cot = ((ombro[0] + maos[0]) / 2, (ombro[1] + maos[1]) / 2 - 1.6)
+    g.tubo((ombro[0], 3.4, ombro[1]), (cot[0], 4.6, cot[1]), 1.3, JAQ, True); g.tubo((cot[0], 4.6, cot[1]), (maos[0], 3.6, maos[1]), 1.1, JAQ, True); g.bola(maos[0], 3.6, maos[1], 1.2, PRETO); g.bola(maos[0], -3.6, maos[1], 1.2, PRETO)
+    g.bola(cab[0], 0, cab[1], 3.7, CAPA); g.poe(((g.U - cab[0]) ** 2 + g.V ** 2 + (g.Z - cab[1]) ** 2 <= 3.9 ** 2) & (g.U > cab[0] + 1.2) & (np.abs(g.Z - cab[1] + .2) < 1.4), VISOR)
+    g.poe(((g.U - cab[0]) ** 2 + g.V ** 2 + (g.Z - cab[1]) ** 2 <= 3.9 ** 2) & (g.A < .8) & (g.Z > cab[1] + 1.2), NEON)
 
 
-def _rider(g, hip, shoulder, head, hands, knee, foot, lean_helmet=0.0):
-    """piloto: jaqueta = cor 'head' do outfit (template amarelo); medidas em px absolutos a partir do eixo."""
-    dv = np.abs(g.V - g.W / 2)
-    _limb(g, hip, knee, 1.1, PANTS, (dv > 0.9) & (dv < 2.7))
-    _limb(g, knee, foot, 1.0, PANTS, (dv > 1.0) & (dv < 2.9))
-    _limb(g, hip, shoulder, 1.9, RIDER, dv < 2.1)
-    _limb(g, shoulder, hands, 0.8, RIDER, (dv > 1.5) & (dv < 3.0))
-    hu, hz = head
-    d = np.sqrt((g.U - hu) ** 2 + (g.Z - hz) ** 2 + (g.V - g.W / 2) ** 2)
-    g.put(d <= 2.5, HELMET)
-    g.put((d <= 2.5) & (g.U > hu + 0.8 + lean_helmet) & (g.Z > hz - 1.1) & (g.Z < hz + 0.8), VISOR)
-
-
-def m_moto(theta=0.0, style='esportiva', rider=True):
-    if style == 'esportiva':
-        g = Grid(42, 12, 25)
-        u, Z, U = g.u, g.Z, g.U
-        dv = np.abs(g.V - g.W / 2)
-        fw, rw, r = 35.5, 6.5, 4.6
-        top = _profile(U / 1.0, [(14, 12.5), (20, 14.2), (27, 14.6), (33, 13.6), (38, 9.5)])
-        wid = _profile(U / 1.0, [(14, 1.7), (22, 2.5), (31, 2.7), (38, 1.6)])
-        fair = (U > 14) & (U < 38.5) & (Z > 4.2) & (Z < top) & (dv < wid)
-        g.put(fair, PAINT)
-        g.put(fair & (dv > wid - 0.7) & (Z > 7.0) & (Z < 8.2) & (U > 17), NEONM)           # filete neon lateral
-        g.put(fair & (U > 22) & (U < 31) & (Z > 9.0) & (Z < 11.0) & (dv > wid - 0.7), PAINT2)  # grafismo
-        g.put((U > 5) & (U < 15) & (Z > 11.0) & (Z < 13.4) & (dv < 1.5), PAINT)            # rabeta
-        g.put((U > 11) & (U < 18) & (Z >= 13.0) & (Z < 14.0) & (dv < 1.7), SEAT)
-        g.put((U > 30) & (U < 34) & (Z >= 13.6) & (Z < 16.0) & (dv < 1.8), GLASS)          # bolha
-        g.put(fair & (U > 37.0) & (Z > 8.5) & (Z < 11.0) & (dv < 1.2), HEAD)
-        g.put((U > 4.4) & (U < 5.8) & (Z > 11.3) & (Z < 13.0) & (dv < 1.2), TAIL)
-        _limb(g, (fw, r), (32, 12.5), 0.8, CHROME, (dv > 0.8) & (dv < 2.0))                # garfo
-        _limb(g, (rw, r), (17, 7.5), 0.9, DARK, (dv > 0.6) & (dv < 2.0))                   # balança
-        _limb(g, (8, 6.0), (22, 5.0), 0.9, CHROME, (g.V > g.W / 2 + 1.6) & (dv < 3.2))     # escape
-        g.bike_wheel(fw, r, theta)
-        g.bike_wheel(rw, r, theta)
-        if rider:
-            _rider(g, hip=(16.5, 14.6), shoulder=(25.5, 19.5), head=(29.0, 21.2), hands=(31.5, 15.2),
-                   knee=(23.0, 11.2), foot=(18.0, 7.2))
-    elif style == 'custom':
-        g = Grid(46, 12, 23)
-        u, Z, U = g.u, g.Z, g.U
-        dv = np.abs(g.V - g.W / 2)
-        fw, rw = 40.0, 6.8
-        tank = (U > 21) & (U < 31) & (Z > 9.5) & (Z < _profile(U / 1.0, [(21, 11.5), (25, 14.0), (29, 13.6), (31, 12.0)])) & \
-            (dv < _profile(U / 1.0, [(21, 1.6), (25, 2.5), (31, 1.8)]))
-        g.put(tank, PAINT)
-        g.put(tank & (dv > 1.6) & (Z > 11.2) & (Z < 12.2), NEONM)
-        rf = np.sqrt((U - rw) ** 2 + (Z - 5.4) ** 2)
-        g.put((rf > 5.6) & (rf < 7.0) & (Z > 5.0) & (U < 13) & (dv < 2.0), PAINT2)         # paralama traseiro
-        ff = np.sqrt((U - fw) ** 2 + (Z - 5.0) ** 2)
-        g.put((ff > 5.2) & (ff < 6.2) & (Z > 6.5) & (dv < 1.7), PAINT2)                    # paralama dianteiro
-        g.put((U > 11) & (U < 21) & (Z >= 9.0) & (Z < 10.6) & (dv < 2.0), SEAT)
-        eng = (U > 18) & (U < 27) & (Z > 3.2) & (Z < 9.2) & (dv < 2.2)                    # motor V2
-        g.put(eng, CHROME)
-        g.put(eng & ((Z.astype(int) % 2) == 0) & (dv > 1.4), DARK)
-        _limb(g, (6, 4.4), (25, 3.6), 0.8, CHROME, (g.V > g.W / 2 + 2.2) & (dv < 3.6))     # escapes
-        _limb(g, (fw, 5.0), (33, 16.5), 0.7, CHROME, (dv > 0.8) & (dv < 1.9))              # garfo longo
-        _limb(g, (32.5, 17.5), (34, 18.0), 0.6, CHROME, dv < 4.2)                          # guidão largo
-        g.put((U > 37) & (U < 39.5) & (Z > 12.0) & (Z < 14.5) & (dv < 1.4), HEAD)
-        g.put((U > 1.5) & (U < 3.0) & (Z > 9.0) & (Z < 10.4) & (dv < 1.2), TAIL)
-        g.bike_wheel(fw, 5.0, theta, half_w=1.4)
-        g.bike_wheel(rw, 5.4, theta, half_w=2.0, spokes=5)
-        _rider(g, hip=(15.5, 11.2), shoulder=(15.0, 19.0), head=(16.2, 21.0), hands=(33.0, 17.5),
-               knee=(23.5, 11.0), foot=(28.0, 5.8))
-    else:   # cápsula: carenagem fechada com bolha
-        g = Grid(44, 12, 18)
-        u, vc, Z, U = g.u, g.vc, g.Z, g.U
-        fw, rw = 0.84 * g.L, 0.16 * g.L
-        top = _profile(u, [(0.04, 8), (0.15, 12.5), (0.5, 13.0), (0.8, 11.5), (0.97, 7)])
-        shell = (Z > 3.0) & (Z < top) & (vc < _profile(u, [(0.03, 0.4), (0.15, 0.85), (0.85, 0.85), (0.98, 0.45)]))
-        g.put(shell, PAINT)
-        g.put(shell & (vc > 0.74) & (Z > 6.5) & (Z < 7.6), NEONM)
-        g.put(shell & (Z > 9.5) & (Z < 10.6) & (vc > 0.7), PAINT2)
-        g.put(shell & (U > 41.5) & (Z > 6.0) & (Z < 9.0) & (vc < 0.5), HEAD)
-        g.put(shell & (U < 3.5) & (Z > 6.5) & (Z < 9.5) & (vc < 0.6), TAIL)
-        hu = 22.0
-        dome = np.sqrt(((g.U - hu) / 1.6) ** 2 + (g.Z - 12.0) ** 2 + ((g.V - g.W / 2) * 1.2) ** 2) <= 4.6
-        g.put(dome & (Z >= 12.0), GLASS)
-        _rider(g, hip=(17.0, 10.0), shoulder=(21.0, 14.0), head=(22.5, 15.0), hands=(27.0, 11.5),
-               knee=(24.0, 8.0), foot=(22.0, 5.0))
-        g.put(dome & (Z >= 12.0) & ~np.isin(g.m, [HELMET, VISOR, RIDER]), GLASS)
-        for wc in (fw, rw):
-            well = (np.sqrt((U - wc) ** 2 + (Z - 4.4) ** 2) <= 5.1) & (Z < 9.0)
-            g.put(well & (g.m != EMPTY), DARK)
-            g.bike_wheel(wc, 4.4, theta, half_w=1.6)
-    return g
-
-
-# ------------------------------------------------------------------ catálogo
-KINDS = {   # chave: (construtor(fase) -> Grid, elevação em px, anima sempre?)
-    'sedan': (lambda f: m_sedan(_theta(f)), None, False),
-    'taxi': (lambda f: m_sedan(_theta(f), 'taxi'), None, False),
-    'viatura': (lambda f: m_sedan(_theta(f), 'viatura', [(1, 1), (1, 0), (0, 1), (1, 1)][f]), None, False),
-    'hatch': (lambda f: m_hatch(_theta(f)), None, False),
-    'esportivo': (lambda f: m_sport(_theta(f)), None, False),
-    'super': (lambda f: m_super(_theta(f)), None, False),
-    'van': (lambda f: m_van(_theta(f)), None, False),
-    'picape': (lambda f: m_pickup(_theta(f)), None, False),
-    'spinner': (lambda f: m_spinner(f), (8, 9, 10, 9), True),
-    'moto_esportiva': (lambda f: m_moto(_theta(f), 'esportiva'), None, False),
-    'moto_custom': (lambda f: m_moto(_theta(f), 'custom'), None, False),
-    'moto_capsula': (lambda f: m_moto(_theta(f), 'capsula'), None, False),
-    'moto_parada': (lambda f: m_moto(0.0, 'esportiva', rider=False), None, False),   # só item estacionado
-}
-FRAMES = 4
-
-
-def _theta(f):
-    """fase 0 = parado; 1..3 = um terço de volta (3 raios) por fase, girando para a frente."""
-    return 0.0 if f == 0 else -(f - 1) * (2 * math.pi / 3) / 3
-
-
-# ------------------------------------------------------------------ orientação e render
-def orient(m, facing):
-    """rotação de verdade: leste = modelo; sul = frente para +y; oeste = 180°; norte = frente para -y."""
-    if facing == 'east':
-        return m
-    if facing == 'west':
-        return m[::-1, ::-1, :]
-    t = np.transpose(m, (1, 0, 2))
-    if facing == 'south':
-        return t[::-1, :, :]
-    return t[:, ::-1, :]
-
-
-def orient_deg(m, deg):
-    """rotação livre no plano do chão: a frente (+x do modelo) passa a apontar para (cos deg, sin deg) em
-    coordenadas de tela (x leste, y sul). Usada nas vistas diagonais da curva (45°, 135°...)."""
-    X, Y, Zn = m.shape
-    S = int(math.ceil(math.hypot(X, Y))) + 2
-    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
-    i, j = np.meshgrid(np.arange(S) + 0.5 - S / 2, np.arange(S) + 0.5 - S / 2, indexing='ij')
-    a = np.floor(i * c + j * s + X / 2).astype(int)        # inverso da rotação -> coordenadas do modelo
-    b = np.floor(-i * s + j * c + Y / 2).astype(int)
-    ok = (a >= 0) & (a < X) & (b >= 0) & (b < Y)
-    out = np.full((S, S, Zn), EMPTY, m.dtype)
-    out[ok] = m[a[ok], b[ok]]
-    return out
-
-
-# altura: na projeção do mapa (altura vai para cima-esquerda) o modelo com proporção real parecia "achatado",
-# visto quase só de cima. Tudo acima da linha das rodas (TALL_Z0 px) é esticado em TALL, para a lateral aparecer
-# como a dos objetos do mapa; as rodas continuam redondas. O fator cai sozinho para o tipo caber no quadro 3x3
-# (frente/costas, diagonal da curva e o item estacionado) e é o mesmo em todas as direções e fases do tipo.
-TALL, TALL_Z0 = 1.5, 6.0
-_KZ = {}
-
-
-def _top_px(m):
-    zs = np.nonzero((m != EMPTY).any((0, 1)))[0]
-    return (zs.max() + 1) / SS if len(zs) else 0.0
-
-
-def tall_k(kind):
-    if kind not in _KZ:
-        build, lifts, anim = KINDS[kind]
-        gs = [build(f) for f in range(FRAMES)]
-        g = gs[0]
-        top = max(_top_px(x.m) for x in gs)
-        lift = max(lifts) if lifts else 0
-        if top <= TALL_Z0:
-            _KZ[kind] = 1.0
-        else:
-            room = min(94 - g.L - lift,                          # norte/sul: comprimento + altura no quadro de 96
-                       94 - (g.L + g.W) * 0.7071 - lift,         # vista diagonal da curva
-                       48 - g.W / 2 - lift) - TALL_Z0            # item estacionado (quadro de 64)
-            _KZ[kind] = float(max(1.0, min(TALL, room / (top - TALL_Z0))))
-    return _KZ[kind]
-
-
-def tall(m, k, z0=TALL_Z0):
-    """estica o modelo na altura acima de z0 px (vizinho mais próximo)."""
-    if k == 1.0:
-        return m
-    X, Y, Z = m.shape
-    Zn = int(np.ceil((z0 + (Z / SS - z0) * k) * SS))
-    zs = (np.arange(Zn) + 0.5) / SS
-    old = np.where(zs <= z0, zs, z0 + (zs - z0) / k)
-    zi = np.minimum(np.floor(old * SS).astype(int), Z - 1)
-    return m[:, :, zi]
-
-
-LIGHT = np.array([-0.45, 0.35, 1.0], np.float32); LIGHT /= np.linalg.norm(LIGHT)
-OUTLINE = (12, 12, 18, 255)
-RS = 2                  # amostras de raster por voxel: cada face visível (topo, sul, leste) vira 4 amostras exatas
-# deslocamento das 4 amostras de cada face em relação a (p, q) = RS * (x - z, y - z)
-FACE_OFFS = (((-2, -2), (-1, -2), (-2, -1), (-1, -1)),      # topo
-             ((-2, 0), (-1, 0), (-1, 1), (0, 1)),          # sul (lateral que encara a câmera)
-             ((0, -2), (0, -1), (1, -1), (1, 0)))          # leste
-FACE_N = np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0]], np.float32)
-FACE_SHADE = np.array([1.0, 0.74, 0.54], np.float32)       # sombreamento chapado estilo Tibia
-AMB = 0.35
-TOP_LIT = AMB + (1 - AMB) * float(FACE_N[0] @ LIGHT)
-
-
-def _shade_colors(mats, face, ns):
-    """cor de cada amostra: material x (sombreamento da face + curvatura suave)."""
-    s_face = FACE_SHADE[face]
-    s_smooth = (AMB + (1 - AMB) * np.clip(ns @ LIGHT, 0, 1)) / TOP_LIT
-    shade = 0.62 * s_face + 0.38 * s_smooth
-    col = np.zeros((len(mats), 3), np.float32)
-    for mat in np.unique(mats):
-        w = mats == mat
-        if mat in MASK:
-            base = np.array([236, 236, 236], np.float32)
-        else:
-            base = np.array(FIXED[mat], np.float32)
-        if mat == NEONM:
-            c = np.full((w.sum(), 3), 255, np.float32)
-        elif mat in EMISSIVE:
-            c = base[None, :] * np.where(face[w] == 0, 1.0, 0.86)[:, None]
-        else:
-            c = base[None, :] * shade[w][:, None]
-            if mat == GLASS:      # vidro: reflexo do céu nas faces de cima, escuro nas laterais
-                up = np.clip(ns[w][:, 2], 0, 1) * (face[w] == 0)
-                c = c + np.array([40, 66, 100], np.float32)[None, :] * up[:, None]
-            elif mat in (CHROME, RIM):
-                c = c + 26 * (face[w] == 0)[:, None]
-        col[w] = c
-    return np.clip(col, 0, 255)
-
-
-def render(m, cx, cy, canvas=(96, 96), lift=0):
-    """m orientado (x leste, y sul, z cima). (cx, cy) = centro da pegada no chão, em px do canvas.
-    Rasteriza as faces expostas de cada voxel (topo, sul, leste) com z-buffer e reduz para pixels do jogo.
-    Devolve (base RGBA, template RGBA)."""
-    X, Y, Zn = m.shape
-    occ = m != EMPTY
-    pad = np.pad(occ, 1)
-    c0 = pad[1:-1, 1:-1, 1:-1]
-    exposed = (c0 & ~pad[1:-1, 1:-1, 2:], c0 & ~pad[1:-1, 2:, 1:-1], c0 & ~pad[2:, 1:-1, 1:-1])
-    k = uniform_filter(occ.astype(np.float32), size=5, mode='constant')
-    k = uniform_filter(k, size=3, mode='constant')
-    gx, gy, gz = np.gradient(k)
-    R = SS * RS
-    Wr, Hr = canvas[0] * R, canvas[1] * R
-    p0 = int(round(RS * (cx * SS - X / 2 - lift * SS)))
-    q0 = int(round(RS * (cy * SS - Y / 2 - lift * SS)))
-    pix_l, dep_l, vox_l, face_l = [], [], [], []
-    for f in range(3):
-        xi, yi, zi = np.nonzero(exposed[f])
-        p = p0 + RS * (xi - zi); q = q0 + RS * (yi - zi)
-        lin = np.ravel_multi_index((xi, yi, zi), m.shape)
-        dep = xi + yi + zi
-        for dx, dy in FACE_OFFS[f]:
-            px, py = p + dx, q + dy
-            ok = (px >= 0) & (px < Wr) & (py >= 0) & (py < Hr)
-            pix_l.append((py * Wr + px)[ok]); dep_l.append(dep[ok]); vox_l.append(lin[ok])
-            face_l.append(np.full(ok.sum(), f, np.int8))
-    pix = np.concatenate(pix_l); dep = np.concatenate(dep_l); vox = np.concatenate(vox_l); face = np.concatenate(face_l)
-    order = np.lexsort((dep, pix))
-    ps = pix[order]
-    last = np.r_[ps[1:] != ps[:-1], True]
-    sel = order[last]
-    pix, vox, face = pix[sel], vox[sel], face[sel]
-    mats = m.ravel()[vox]
-    ns = -np.stack([gx.ravel()[vox], gy.ravel()[vox], gz.ravel()[vox]], -1)
-    ns /= (np.linalg.norm(ns, axis=-1, keepdims=True) + 1e-6)
-    col = _shade_colors(mats, face, ns)
-    gl = mats == GLASS                      # reflexo diagonal nos vidros
-    if gl.any():
-        px_, py_ = pix % Wr, pix // Wr
-        streak = ((px_ + py_) % (R * 12)) < R * 2
-        col[gl & streak] = np.clip(col[gl & streak] + np.array([46, 58, 70], np.float32), 0, 255)
-    img = np.zeros((Hr * Wr, 3), np.float32); img[pix] = col
-    alpha = np.zeros(Hr * Wr, bool); alpha[pix] = True
-    matimg = np.zeros(Hr * Wr, np.uint8); matimg[pix] = mats
-    # reduz RxR amostras -> 1 pixel do jogo
-    H, W = canvas[1], canvas[0]
-    a4 = alpha.reshape(H, R, W, R).transpose(0, 2, 1, 3).reshape(H, W, R * R)
-    c4 = img.reshape(H, R, W, R, 3).transpose(0, 2, 1, 3, 4).reshape(H, W, R * R, 3)
-    m4 = matimg.reshape(H, R, W, R).transpose(0, 2, 1, 3).reshape(H, W, R * R)
-    cnt = a4.sum(-1)
-    opaque = cnt * 2 >= R * R
-    mean = (c4 * a4[..., None]).sum(2) / np.maximum(cnt, 1)[..., None]
-    best = np.zeros((H, W), np.uint8); bestn = np.zeros((H, W), int)
-    for mat in np.unique(m4[a4]):
-        c = ((m4 == mat) & a4).sum(-1)
-        upd = c > bestn
-        best[upd] = mat; bestn[upd] = c[upd]
-    base = np.zeros((H, W, 4), np.uint8)
-    base[opaque, :3] = np.clip(mean[opaque], 0, 255).astype(np.uint8); base[opaque, 3] = 255
-    tmpl = np.zeros((H, W, 4), np.uint8)
-    for mat, mc in MASK.items():
-        sel_ = opaque & (best == mat)
-        tmpl[sel_, :3] = mc; tmpl[sel_, 3] = 255
-        if mat != NEONM:   # base da pintura em cinza puro (o cliente multiplica pela cor do outfit)
-            g_ = base[sel_, :3].astype(np.float32).mean(-1, keepdims=True)
-            base[sel_, :3] = np.clip(g_, 0, 255).astype(np.uint8)
-    # contorno escuro de 1 px (fora da silhueta)
-    op = base[..., 3] > 0
-    nb = np.zeros_like(op)
-    nb[1:, :] |= op[:-1, :]; nb[:-1, :] |= op[1:, :]; nb[:, 1:] |= op[:, :-1]; nb[:, :-1] |= op[:, 1:]
-    edge = nb & ~op
-    base[edge] = OUTLINE
-    return Image.fromarray(base, 'RGBA'), Image.fromarray(tmpl, 'RGBA')
-
-
-def place(facing, g, canvas):
-    """centro da pegada no canvas: a frente encosta na borda do quadro da criatura (canto inferior direito)."""
-    W, H = canvas
-    if facing in ('east', 'west'):
-        return W - 2 - g.L / 2, H - 16
-    return W - 16, H - 2 - g.L / 2
-
-
-DIRS = ('north', 'east', 'south', 'west')
-
-
-def outfit_frames(kind):
-    """frames[fase][direção] -> (base, template), na ordem de direções do Tibia (N, E, S, W)."""
-    build, lifts, anim = KINDS[kind]
-    out = []
-    for f in range(FRAMES):
-        g = build(f)
-        lift = lifts[f] if lifts else 0
-        row = []
-        for d in DIRS:
-            cx, cy = place(d, g, (96, 96))
-            row.append(render(orient(tall(g.m, tall_k(kind)), d), cx, cy, (96, 96), lift))
-        out.append(row)
-    return out, anim
-
-
-# curva em 3 etapas (reto -> 45° -> reto): na esquina o carro dá um passo com a vista diagonal. A pegada diagonal
-# fica a meio caminho entre a de leste/oeste (que se estende para trás, a oeste do quadro) e a de norte/sul (para
-# cima), recuada só o bastante para caber nos 3x3 quadros do outfit.
-DIAG = {'ne': -45, 'se': 45, 'sw': 135, 'nw': -135}
-# um outfit por diagonal, com a mesma imagem nas 4 direções (o script troca antes do passo da esquina)
-
-
-def diag_frames(kind):
-    """frames[fase][diagonal] -> (base, template) para ne, se, sw, nw."""
-    build, lifts, anim = KINDS[kind]
-    out = []
-    for f in range(FRAMES):
-        g = build(f)
-        lift = lifts[f] if lifts else 0
-        row = {}
-        for dn, deg in DIAG.items():
-            m = orient_deg(tall(g.m, tall_k(kind)), deg)
-            half = (g.L / 2 + g.W / 2) * 0.7071       # meia caixa da pegada girada (px)
-            c = 96 - 2 - half
-            row[dn] = render(m, c, c, (96, 96), lift)
-        out.append(row)
-    return out, anim
-
-
-def colorize(base, tmpl, colors):
-    """aplica as cores (head, body, legs, feet) como o cliente: base x cor da paleta nas áreas do template."""
-    b = np.array(base).astype(np.float32); t = np.array(tmpl)
-    for mc, ci in zip(((255, 255, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255)), colors):
-        w = (t[..., 3] > 0) & (t[..., 0] == mc[0]) & (t[..., 1] == mc[1]) & (t[..., 2] == mc[2])
-        b[w, :3] = b[w, :3] * np.array(PALETTE[ci], np.float32) / 255
-    return Image.fromarray(np.clip(b, 0, 255).astype(np.uint8), 'RGBA')
-
-
-def item_sprite(kind, colors, facing, lift=0, frame=0):
-    """carro estacionado (item fixo, cores já aplicadas): leste 96x64, sul 64x96."""
-    g = KINDS[kind][0](frame)
-    canvas = (96, 64) if facing == 'east' else (64, 96)
-    if facing == 'east':
-        cx, cy = canvas[0] - 2 - g.L / 2, canvas[1] - 16
+def m_moto(f=0, tipo='esportiva', piloto=True):
+    q = GIRO(f) * 5 / 3
+    if tipo == 'esportiva':
+        g = Modelo(47, 13, 33); r = 6.4; fr, tr = 39.6, 7.6
+        g.tubo((tr, 0, r), (18, 0, 9.5), 1.7, PRETO); g.caixa(16, 27, -3, 3, 5, 12, PRETO); g.tubo((10, 3.6, 8), (24, 3.2, 6.4), 1.5, CROMO)
+        cur = g.perfil([(12, 15.4), (20, 17.0), (28, 17.4), (34, 16.4), (42, 10.6)]); lar = g.perfil([(12, 2.2), (20, 3.4), (30, 4.0), (37, 3.2), (43, 1.6)]); bas = g.perfil([(12, 13.6), (17, 10), (22, 5.4), (32, 5.4), (38, 8.4), (43, 9.6)])
+        car = (g.U > 12) & (g.U < 43) & (g.Z > bas) & (g.Z < cur - (g.A / lar) ** 2 * 1.6) & (g.A < lar)
+        g.poe(car, PINT); g.poe(car & (g.A > lar - 1.3) & (g.Z > 11.4) & (g.Z < 13.0) & (g.U > 20) & (g.U < 38), PIN2); g.poe(car & (g.A > lar - 1.3) & (g.Z > 7.0) & (g.Z < 8.2) & (g.U > 21), NEON)
+        g.poe((g.U > 3) & (g.U < 14) & (g.A < 2.2) & (g.Z > 13 + (14 - g.U) * .28) & (g.Z < 15.4 + (14 - g.U) * .22), PINT); g.caixa(9, 19, -2.6, 2.6, 15.6, 17.0, BANCO)
+        g.poe((g.U > 34.5) & (g.U < 39.5) & (g.A < 2.6) & (g.Z > 14.6) & (g.Z < 20.4 - (g.U - 34.5) * 1.0), VID)
+        g.poe(car & (g.U > 39.6) & (g.Z > 9.6) & (g.A < 2.2), FAROL); g.caixa(2.6, 4.4, -2, 2, 15.6, 17.6, FREIO if f == 0 else LANT)
+        g.tubo((fr, 2.0, r), (35.5, 2.4, 15.5), .9, CROMO, True)
+        g.roda_moto(fr, r, q, neon=True); g.roda_moto(tr, r, q, 2.0, neon=True)
+        if piloto: _piloto(g, (14.5, 18.0), (25.0, 25.2), (28.6, 28.0), (34.0, 18.6), (24.0, 14.0), (17.6, 8.6))
+    elif tipo == 'custom':
+        g = Modelo(50, 15, 35); fr, tr = 43.0, 8.0
+        g.caixa(18, 28, -3.2, 3.2, 4, 11.5, CROMO); g.poe((g.U > 18) & (g.U < 28) & (g.A < 3.4) & (g.Z > 4) & (g.Z < 11.5) & ((g.Z * 1.0).astype(int) % 3 == 0), PRETO)
+        g.tubo((tr, 0, 6.6), (20, 0, 10), 1.8, PRETO); g.tubo((4, 4.2, 5.4), (27, 3.8, 5.4), 1.3, CROMO); g.tubo((4, 4.4, 7.8), (24, 3.8, 7.6), 1.1, CROMO)
+        tan = (((g.U - 27.5) / 6.6) ** 2 + (g.V / 3.8) ** 2 + ((g.Z - 14.4) / 3.2) ** 2 <= 1); g.poe(tan, PINT); g.poe(tan & (g.A > 2.2) & (np.abs(g.Z - 14.4) < .7), NEON)
+        rt = np.sqrt((g.U - tr) ** 2 + (g.Z - 6.6) ** 2); g.poe((rt > 7.2) & (rt < 8.8) & (g.Z > 7.5) & (g.U < 16) & (g.A < 2.8), PIN2)
+        rf = np.sqrt((g.U - fr) ** 2 + (g.Z - 6.4) ** 2); g.poe((rf > 6.8) & (rf < 8.0) & (g.Z > 9) & (g.A < 2.0), PIN2)
+        g.poe((g.U > 10) & (g.U < 21) & (g.A < 3.2) & (g.Z > 11) & (g.Z < 13.4 + np.clip(13 - g.U, 0, 3) * .9), BANCO)
+        g.tubo((fr, 2.0, 6.4), (34.0, 2.4, 20.0), .9, CROMO, True); g.tubo((33.5, -6.4, 21.4), (33.5, 6.4, 21.4), .9, CROMO); g.bola(37.6, 0, 16.8, 2.2, CROMO); g.poe((g.U > 38.0) & ((g.U - 37.6) ** 2 + g.V ** 2 + (g.Z - 16.8) ** 2 < 5.4), FAROL)
+        g.caixa(0.6, 2.4, -1.8, 1.8, 11.6, 13.4, FREIO if f == 0 else LANT)
+        g.roda_moto(fr, 6.4, q, 1.6, 5); g.roda_moto(tr, 6.6, q, 2.4, 5)
+        if piloto: _piloto(g, (15.4, 15.0), (16.6, 25.0), (18.4, 30.0), (32.0, 21.6), (25.0, 14.6), (32.0, 8.0))
     else:
-        cx, cy = canvas[0] - 16, canvas[1] - 2 - g.L / 2
-    b, t = render(orient(tall(g.m, tall_k(kind)), facing), cx, cy, canvas, lift)
-    return colorize(b, t, colors)
+        g = Modelo(58, 15, 28); fr, tr = 48.6, 9.4; r = 7.6
+        cur = g.perfil([(3, 11.0), (10, 15.6), (17, 14.0), (24, 11.6), (31, 14.6), (38, 17.6), (44, 16.0), (52, 9.4)]); lar = g.perfil([(3, 2.4), (10, 4.6), (20, 5.6), (34, 6.0), (44, 5.0), (52, 2.4)]); bas = g.perfil([(3, 9.0), (12, 7.0), (18, 3.4), (38, 3.4), (44, 7.0), (52, 8.2)])
+        cas = (g.U > 3) & (g.U < 52) & (g.Z > bas) & (g.Z < cur - (g.A / lar) ** 2 * 2.6) & (g.A < lar)
+        g.poe(cas, PINT); g.poe(cas & (g.Z < 5.2), PRETO); g.poe(cas & (g.A > lar - 1.5) & (np.abs(g.Z - 9.4) < .8) & (g.U > 17) & (g.U < 41), PIN2); g.poe(cas & (g.A > lar - 1.6) & (g.Z > 5.2) & (g.Z < 6.4) & (g.U > 18) & (g.U < 40), NEON)
+        g.caixa(15, 27, -3.4, 3.4, 11.0, 13.0, BANCO); g.caixa(12.5, 15.5, -3.6, 3.6, 12, 18.6, PINT); g.caixa(13.8, 15.8, -3.0, 3.0, 12, 18.0, BANCO)
+        if piloto: _piloto(g, (18.6, 14.6), (19.4, 22.0), (21.4, 25.0), (33.0, 17.4), (29.0, 14.4), (36.0, 9.0))
+        g.poe((g.U > 32.5) & (g.U < 41) & (g.A < 4.2) & (g.Z > 15) & (g.Z < 23.2 - (g.U - 32.5) * .85), VID)
+        g.poe(cas & (g.U > 47.4) & (g.Z > 9.4), FAROL); g.poe(cas & (g.U < 5.4), FREIO if f == 0 else LANT)
+        for u in (fr, tr):
+            d = np.sqrt((g.U - u) ** 2 + (g.Z - r) ** 2); g.poe((d < r + 1.2) & (g.m != NADA) & (g.Z < 14.2), PRETO); g.poe((d < r + 1.2) & (g.A > 3.2) & (g.Z < 14.2), NADA)
+            g._disco(d, g.U - u, g.Z - r, r, q, g.A <= 3.0, 3, PINT); g.poe((d < .82 * r) & (d > .66 * r) & (g.A <= 3.0), NEON)
+    return g
 
 
-# ------------------------------------------------------------------ tipos usados no jogo
-# cores = (head = jaqueta do piloto, body = pintura, legs = segunda cor, feet = neon), em hex -> paleta do outfit
+# ------------------------------------------------------------------ catálogo: chave -> (construtor(fase), anima sempre?, elevação em px)
+KINDS = {
+    'sedan': (lambda f: m_sedan(f), False, 0), 'taxi': (lambda f: m_sedan(f, 'taxi'), False, 0), 'viatura': (lambda f: m_sedan(f, 'viatura'), True, 0),
+    'hatch': (m_hatch, False, 0), 'esportivo': (m_esportivo, False, 0), 'super': (m_super, False, 0), 'van': (m_van, False, 0), 'picape': (m_picape, False, 0),
+    'spinner': (m_spinner, True, 3), 'moto_esportiva': (lambda f: m_moto(f, 'esportiva'), False, 0), 'moto_custom': (lambda f: m_moto(f, 'custom'), False, 0),
+    'moto_capsula': (lambda f: m_moto(f, 'capsula'), False, 0), 'moto_parada': (lambda f: m_moto(0, 'esportiva', False), False, 0)}
+FASES = 4
+# 16 direções no sentido horário a partir de leste; as 4 retas e as 12 de curva
+RUMOS = ('e', 'ese', 'se', 'sse', 's', 'ssw', 'sw', 'wsw', 'w', 'wnw', 'nw', 'nnw', 'n', 'nne', 'ne', 'ene')
+RETAS = ('e', 's', 'w', 'n')
+GRAU = {k: 22.5 * i for i, k in enumerate(RUMOS)}
+# cores = (pintura, segunda cor, neon, jaqueta do piloto)
 TYPES = {
-    'sedan': ('Sedan', [('#ffffff', '#c9ccd4', '#1d1f26', '#2ff3ff'), ('#ffffff', '#3a4a6b', '#c9ccd4', '#ff2fb4'),
-                        ('#ffffff', '#7a1f2b', '#1d1f26', '#ffe23a'), ('#ffffff', '#2d6b4a', '#c9ccd4', '#2ff3ff')]),
-    'taxi': ('Taxi', [('#ffffff', '#e8c33a', '#1d1f26', '#2ff3ff'), ('#ffffff', '#e8c33a', '#1d1f26', '#ff2fb4')]),
-    'viatura': ('Viatura', [('#ffffff', '#1d1f26', '#e8e8f0', '#3b6bff')]),
-    'hatch': ('Hatch', [('#ffffff', '#2bb3c9', '#e8e8f0', '#ff2fb4'), ('#ffffff', '#ff7a1a', '#1d1f26', '#2ff3ff'),
-                        ('#ffffff', '#b45cff', '#e8e8f0', '#ffe23a')]),
-    'esportivo': ('Esportivo', [('#ffffff', '#d0243a', '#1d1f26', '#ff2fb4'), ('#ffffff', '#1d1f26', '#d0243a', '#ff2fb4'),
-                                ('#ffffff', '#ffe23a', '#1d1f26', '#2ff3ff')]),
-    'super': ('Superesportivo', [('#ffffff', '#1d1f26', '#b45cff', '#b45cff'), ('#ffffff', '#e8e8f0', '#2ff3ff', '#2ff3ff')]),
-    'van': ('Van de Entrega', [('#ffffff', '#e8e8f0', '#ff9a2f', '#ff9a2f'), ('#ffffff', '#3a4a6b', '#2ff3ff', '#2ff3ff')]),
-    'picape': ('Picape', [('#ffffff', '#ff7a1a', '#1d1f26', '#ffe23a'), ('#ffffff', '#5b6b3a', '#1d1f26', '#ff9a2f')]),
-    'spinner': ('Viatura Voadora', [('#ffffff', '#20232b', '#e8e8f0', '#2ff3ff')]),
-    'moto_esportiva': ('Moto', [('#ff2fb4', '#2ff3ff', '#1d1f26', '#ff2fb4'), ('#2ff3ff', '#d0243a', '#e8e8f0', '#2ff3ff'),
-                                ('#ffe23a', '#1d1f26', '#ffe23a', '#ffe23a')]),
-    'moto_custom': ('Moto Custom', [('#7a4a2a', '#1d1f26', '#c9ccd4', '#ff9a2f'), ('#1d1f26', '#7a1f2b', '#c9ccd4', '#ff2fb4')]),
-    'moto_capsula': ('Moto Capsula', [('#2b6bff', '#d0243a', '#e8e8f0', '#2ff3ff'), ('#ff2fb4', '#e8e8f0', '#1d1f26', '#ff2fb4')]),
+    'sedan': ('Sedan', [('#b9c0cc', '#1d1f26', '#2ff3ff', '#ffffff'), ('#35508c', '#c9ccd4', '#ff2fb4', '#ffffff'), ('#8c2334', '#1d1f26', '#ffe23a', '#ffffff'), ('#2f7a55', '#c9ccd4', '#2ff3ff', '#ffffff')]),
+    'taxi': ('Taxi', [('#f2c02c', '#1d1f26', '#2ff3ff', '#ffffff'), ('#f2c02c', '#1d1f26', '#ff2fb4', '#ffffff')]),
+    'viatura': ('Viatura', [('#262a38', '#e8e8f0', '#3b6bff', '#ffffff')]),
+    'hatch': ('Hatch', [('#25b4cf', '#e8e8f0', '#ff2fb4', '#ffffff'), ('#ff7a1a', '#23252e', '#2ff3ff', '#ffffff'), ('#a34fe8', '#e8e8f0', '#ffe23a', '#ffffff')]),
+    'esportivo': ('Esportivo', [('#d8203a', '#f2f2f6', '#ff2fb4', '#ffffff'), ('#2b2e3c', '#d8203a', '#ff2fb4', '#ffffff'), ('#ffd92e', '#1d1f26', '#2ff3ff', '#ffffff')]),
+    'super': ('Superesportivo', [('#2e2f42', '#b45cff', '#c46bff', '#ffffff'), ('#e4e7f0', '#2ff3ff', '#2ff3ff', '#ffffff')]),
+    'van': ('Van de Entrega', [('#e6e8ee', '#ff8a1f', '#ff9a2f', '#ffffff'), ('#33467a', '#2ff3ff', '#2ff3ff', '#ffffff')]),
+    'picape': ('Picape', [('#ff7a1a', '#1d1f26', '#ffe23a', '#ffffff'), ('#66783f', '#1d1f26', '#ff9a2f', '#ffffff')]),
+    'spinner': ('Viatura Voadora', [('#39415a', '#dfe4f0', '#2ff3ff', '#ffffff')]),
+    'moto_esportiva': ('Moto', [('#22c3dd', '#1d1f26', '#ff2fb4', '#e0389a'), ('#d8203a', '#e8e8f0', '#2ff3ff', '#2c9fb8'), ('#2b2e3c', '#ffe23a', '#ffe23a', '#d9b82a')]),
+    'moto_custom': ('Moto Custom', [('#2b2e3c', '#c9ccd4', '#ff9a2f', '#7a4a2a'), ('#8c2334', '#c9ccd4', '#ff2fb4', '#33353f')]),
+    'moto_capsula': ('Moto Capsula', [('#e01f35', '#f2f2f6', '#2ff3ff', '#b3202f'), ('#e4e7f0', '#2b2e3c', '#ff2fb4', '#c93b93')]),
 }
-# carros estacionados (itens fixos): chave do item car_<chave>_east/south -> (modelo, cores, nome)
+# estacionados: chave -> (modelo, cores, nome). Grupos carro_<chave>_<e|s|w|n>; as chaves antigas car_<chave>_east/south seguem valendo.
 PARKED = [
-    ('amarelo', 'taxi', ('#ffffff', '#e8c33a', '#1d1f26', '#2ff3ff'), 'taxi estacionado'),
-    ('vermelho', 'esportivo', ('#ffffff', '#d0243a', '#1d1f26', '#ff2fb4'), 'carro esportivo'),
-    ('ciano', 'hatch', ('#ffffff', '#2bb3c9', '#e8e8f0', '#ff2fb4'), 'hatch compacto'),
-    ('preto', 'super', ('#ffffff', '#1d1f26', '#b45cff', '#b45cff'), 'superesportivo'),
-    ('prata', 'sedan', ('#ffffff', '#c9ccd4', '#1d1f26', '#2ff3ff'), 'sedan'),
-    ('azul', 'sedan', ('#ffffff', '#3a4a6b', '#c9ccd4', '#ff2fb4'), 'sedan'),
-    ('laranja', 'picape', ('#ffffff', '#ff7a1a', '#1d1f26', '#ffe23a'), 'picape'),
-    ('van', 'van', ('#ffffff', '#e8e8f0', '#ff9a2f', '#ff9a2f'), 'van de entrega'),
-    ('moto', 'moto_parada', ('#ffffff', '#2ff3ff', '#1d1f26', '#ff2fb4'), 'moto esportiva'),
+    ('amarelo', 'taxi', TYPES['taxi'][1][0], 'taxi estacionado'), ('vermelho', 'esportivo', TYPES['esportivo'][1][0], 'carro esportivo'), ('ciano', 'hatch', TYPES['hatch'][1][0], 'hatch compacto'),
+    ('preto', 'super', TYPES['super'][1][0], 'superesportivo'), ('prata', 'sedan', TYPES['sedan'][1][0], 'sedan'), ('azul', 'sedan', TYPES['sedan'][1][1], 'sedan'),
+    ('laranja', 'picape', TYPES['picape'][1][0], 'picape'), ('van', 'van', TYPES['van'][1][0], 'van de entrega'), ('moto', 'moto_parada', TYPES['moto_esportiva'][1][0], 'moto esportiva'),
 ]
 PARKED_KEYS = tuple(k for k, *_ in PARKED)
 PARKED_CARS = tuple(k for k, kind, *_ in PARKED if not kind.startswith('moto'))
+# (tipo, número da cor) -> chave do outfit; a lista de todas as unidades que existem
+UNIDADES = [(k, i) for k, (_, cs) in TYPES.items() for i in range(len(cs))]
 
 
-def type_colors(kind, i):
-    """cores (índices da paleta) da i-ésima unidade de um tipo."""
-    sets = TYPES[kind][1]
-    return C(*sets[i % len(sets)])
+def look_key(kind, i, rumo):
+    """chave do outfit em ids['_looktypes']."""
+    return 'v_%s%d_%s' % (kind, i % len(TYPES[kind][1]), rumo)
 
 
-# cores de exemplo (head, body, legs, feet) para prévias e para os carros estacionados
-def C(head, body, legs, feet):
-    return tuple(pal(x) if isinstance(x, str) else x for x in (head, body, legs, feet))
+# ------------------------------------------------------------------ câmera e desenho
+def camera(ang, moto=False):
+    """a, b, c da projeção para uma direção em graus: na horizontal, teto e lado sul quase sem inclinação; na vertical, teto e lado leste.
+    A moto é estreita e tem um piloto em pé: inclina menos."""
+    w = abs(math.sin(math.radians(ang)))
+    return (.16 + .20 * w, .74 + .10 * w, .92 - .14 * w) if moto else (.16 + .36 * w, .74 + .12 * w, .92 - .27 * w)
 
 
-# ------------------------------------------------------------------ prévia
-def _asphalt(w, h):
-    r = np.random.RandomState(3)
-    a = np.zeros((h, w, 4), np.uint8)
-    a[..., :3] = np.clip(np.array([31, 34, 41]) + r.randint(-4, 5, (h, w, 1)), 0, 255)
-    a[..., 3] = 255
-    a[::32, :, :3] = (40, 44, 52); a[:, ::32, :3] = (40, 44, 52)
+def desloca(ang, L, W, moto=False):
+    """centro do veículo em relação ao centro do quadro da criatura (px). O outfit só cresce para cima e para a esquerda, então a pegada encosta na
+    borda direita/inferior do quadro; na reta o carro fica centrado na faixa."""
+    c, s = abs(math.cos(math.radians(ang))), abs(math.sin(math.radians(ang))); b = camera(ang, moto)[1]
+    return 16 - max(16., (L / 2) * c + (W / 2) * s) if c > 1e-6 else 0., 16 - max(16., ((L / 2) * s + (W / 2) * c) * b) if s > 1e-6 else 0.
+
+
+_GEO = {}
+
+
+def _modelo(kind, f):
+    """voxels e normais do tipo (guardados: as 16 direções usam o mesmo modelo)."""
+    k = (kind, f)
+    if k not in _GEO:
+        g = KINDS[kind][0](f); occ = np.pad((g.m != NADA), 4).astype(np.float32)
+        q = uniform_filter(uniform_filter(uniform_filter(occ, 7), 5), 3); gx, gy, gz = (-d[4:-4, 4:-4, 4:-4] for d in np.gradient(q)); n = np.sqrt(gx * gx + gy * gy + gz * gz) + 1e-6
+        _GEO[k] = (g, gx / n, gy / n, gz / n)
+    return _GEO[k]
+
+
+def _cores(kind_cores):
+    """material -> cor base, para um conjunto de cores."""
+    p, p2, ne, jq = (hexc(c) for c in kind_cores)
+    t = np.zeros((32, 3), np.float32)
+    for k, v in FIXO.items(): t[k] = v
+    t[PINT], t[PIN2], t[NEON], t[JAQ], t[JUNTA] = p, p2, ne, jq, tuple(v * .42 for v in p); t[VID] = (52, 84, 118)
+    return t
+
+
+_RAIO = {}
+
+
+def _raios(kind, ang, fase, canvas, centro, lift):
+    """para cada amostra da tela, a primeira parte do veículo que o raio encontra (de cima para baixo). Guardado: as cores não mudam a geometria."""
+    k = (kind, ang, fase, canvas, centro, lift)
+    if k in _RAIO: return _RAIO[k]
+    g, nx_, ny_, nz_ = _modelo(kind, fase); a, b, c = camera(ang, kind.startswith('moto')); th = math.radians(ang); co, se = math.cos(th), math.sin(th); W, H = canvas
+    sx = (np.arange(W * R) + .5) / R - centro[0]; sy = (np.arange(H * R) + .5) / R - centro[1]
+    SX, SY = np.meshgrid(sx, sy); SX, SY = SX.ravel().astype(np.float32), SY.ravel().astype(np.float32)
+    mat = np.zeros(SX.size, np.uint8); vox = np.zeros(SX.size, np.int64); px = np.zeros(SX.size, np.float32); py = np.zeros(SX.size, np.float32)
+    vivo = np.arange(SX.size); m = g.m; X, Y, Q = m.shape
+    for q in range(Q - 1, -1, -1):
+        z = (q + .5) / SS + lift
+        x = SX[vivo] + a * z; y = (SY[vivo] + c * z) / b
+        iu = np.floor((x * co + y * se + g.L / 2) * SS).astype(np.int32); iv = np.floor((-x * se + y * co + g.W / 2) * SS).astype(np.int32)
+        j = np.flatnonzero((iu >= 0) & (iu < X) & (iv >= 0) & (iv < Y))
+        if not j.size: continue
+        v = m[iu[j], iv[j], q]; hit = v != NADA
+        if hit.any():
+            j = j[hit]; t = vivo[j]; mat[t] = v[hit]; vox[t] = (iu[j].astype(np.int64) * Y + iv[j]) * Q + q; px[t] = x[j]; py[t] = y[j]
+            fica = np.ones(vivo.size, bool); fica[j] = False; vivo = vivo[fica]
+    q = np.flatnonzero(mat != NADA); vq = vox[q]; nu, nv, nz = nx_.ravel()[vq], ny_.ravel()[vq], nz_.ravel()[vq]
+    # reduz R x R amostras: o material que domina o pixel decide (bordas nítidas, sem cinza no meio)
+    f = lambda t: t.reshape(H, R, W, R).swapaxes(1, 2).reshape(H, W, R * R)
+    M = f(mat); cheio = (M != NADA).sum(-1) * 2 >= R * R
+    peso = np.stack([(M == k_).sum(-1) * (2.2 if k_ in EMITE else 1.0 if k_ != JUNTA else 1.3) for k_ in range(1, 32)], -1); dom = peso.argmax(-1) + 1
+    s = M == dom[..., None]; cnt = np.maximum(s.sum(-1), 1); pos = np.stack([(f(px) * s).sum(-1) / cnt, (f(py) * s).sum(-1) / cnt], -1)
+    viz = np.zeros_like(cheio); viz[1:] |= cheio[:-1]; viz[:-1] |= cheio[1:]; viz[:, 1:] |= cheio[:, :-1]; viz[:, :-1] |= cheio[:, 1:]
+    r = dict(q=q, mt=mat[q], nx=nu * co - nv * se, ny=nu * se + nv * co, nz=nz, z=(vq % Q + .5) / SS, vis=(a, c / b), sx=SX[q], sy=SY[q], cheio=cheio, s=s, cnt=cnt, pos=pos, borda=viz & ~cheio, n=SX.size)
+    if len(_RAIO) > 8: _RAIO.clear()
+    _RAIO[k] = r
+    return r
+
+
+def desenha(kind, cores, ang, fase=0, canvas=(TELA, TELA), centro=None, lift=None):
+    """imagem RGBA do veículo na direção ang (graus, 0 = leste, 90 = sul) e, por pixel, a posição (x, y) no chão da parte que aparece
+    (relativa ao centro do veículo; serve para fatiar os estacionados em quadros)."""
+    W, H = canvas; lift = KINDS[kind][2] if lift is None else lift
+    if centro is None:
+        g = _modelo(kind, fase)[0]; ox, oy = desloca(ang, g.L, g.W, kind.startswith('moto')); centro = (W - 16 + ox, H - 16 + oy)
+    r = _raios(kind, ang, fase, canvas, centro, lift)
+    img = np.zeros((r['n'], 3), np.float32); img[r['q']] = _luz(r['mt'], _cores(cores), r['nx'], r['ny'], r['nz'], r['z'], r['vis'], r['sx'], r['sy'])
+    C = img.reshape(H, R, W, R, 3).swapaxes(1, 2).reshape(H, W, R * R, 3)
+    out = np.zeros((H, W, 4), np.uint8); out[..., :3] = np.clip((C * r['s'][..., None]).sum(2) / r['cnt'][..., None], 0, 255); out[..., 3] = 255
+    out[~r['cheio']] = 0; out[r['borda']] = (14, 14, 22, 255)
+    return Image.fromarray(out, 'RGBA'), r['pos']
+
+
+def _luz(mt, tab, nx, ny, nz, z, vis, sx, sy):
+    """sombreamento: topo claro, sul médio, leste escuro (luz do oeste, como nos prédios) e um brilho nas quinas da pintura."""
+    base = tab[mt]; sh = np.clip(.58 + .38 * nz + .13 * ny - .12 * nx, .30, 1.0) * (.80 + .20 * np.clip(z / 9, 0, 1))
+    col = base * sh[:, None] + np.array([5, 7, 14], np.float32) * (1 - sh)[:, None]
+    v = np.array([vis[0], vis[1], 1.0]); l = np.array([-.50, .20, .84]); h = v / np.linalg.norm(v) + l / np.linalg.norm(l); h /= np.linalg.norm(h)
+    sp = np.clip(nx * h[0] + ny * h[1] + nz * h[2], 0, 1)
+    br = np.isin(mt, list(BRILHA)); col[br] = col[br] * (1 + .16 * sp[br] ** 5)[:, None] + (255 - np.minimum(col[br], 255)) * (.40 * sp[br] ** 30)[:, None]
+    vd = mt == VID                                                        # vidro: escuro na lateral, céu refletido no para-brisa e um risco de luz na diagonal
+    if vd.any():
+        t = np.clip(nz[vd], 0, 1)[:, None]; col[vd] = np.array([26, 40, 62], np.float32) * (1 - t) + np.array([92, 146, 186], np.float32) * t
+        risco = ((sx[vd] - sy[vd] * .8) % 17) < 2.6; col[vd] = np.where(risco[:, None], col[vd] * .55 + np.array([200, 226, 240], np.float32) * .45, col[vd])
+    teto = np.array([238, 241, 248], np.float32); col = np.minimum(col, teto)
+    em = np.isin(mt, list(EMITE)); col[em] = base[em]
+    return np.clip(col, 0, 255)
+
+
+def _quadros(im):
+    """reduz a paleta (o traço do Tibia tem poucas cores por peça) sem mexer nas luzes."""
+    a = np.asarray(im).copy(); m = a[..., 3] > 0
+    q = Image.fromarray(a[..., :3]).quantize(48, Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE).convert('RGB'); a[m, :3] = np.asarray(q)[m]
     return Image.fromarray(a, 'RGBA')
 
 
-SAMPLE = {
-    'sedan': ('#ffffff', '#c9ccd4', '#1d1f26', '#2ff3ff'), 'taxi': ('#ffffff', '#e8c33a', '#1d1f26', '#2ff3ff'),
-    'viatura': ('#ffffff', '#1d1f26', '#e8e8f0', '#3b6bff'), 'hatch': ('#ffffff', '#2bb3c9', '#e8e8f0', '#ff2fb4'),
-    'esportivo': ('#ffffff', '#d0243a', '#1d1f26', '#ff2fb4'), 'super': ('#ffffff', '#1d1f26', '#b45cff', '#b45cff'),
-    'van': ('#ffffff', '#e8e8f0', '#ff9a2f', '#ff9a2f'), 'picape': ('#ffffff', '#ff7a1a', '#1d1f26', '#ffe23a'),
-    'spinner': ('#ffffff', '#20232b', '#e8e8f0', '#2ff3ff'),
-    'moto_esportiva': ('#ff2fb4', '#2ff3ff', '#1d1f26', '#ff2fb4'), 'moto_custom': ('#7a4a2a', '#1d1f26', '#c9ccd4', '#ff9a2f'),
-    'moto_capsula': ('#2b6bff', '#d0243a', '#e8e8f0', '#2ff3ff'),
-}
+_AQUI = os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(os.path.dirname(_AQUI), 'pack_out', 'cache')
+_SIG = hashlib.md5(open(os.path.abspath(__file__), 'rb').read()).hexdigest()[:10]
 
 
-def preview(out_dir, gif=True):
-    """veiculos_catalogo.png (12 tipos x 4 direções x 2 quadros) e, com gif=True, veiculos_animacao.gif."""
-    os.makedirs(out_dir, exist_ok=True)
-    kinds = list(TYPES)
-    cell = 112
-    sheet = Image.new('RGBA', (cell * 8 + 160, cell * len(kinds)), (18, 19, 24, 255))
+def _arq(kind, rumo): return os.path.join(CACHE, 'veic_%s_%s-%s.npz' % (kind, rumo, _SIG))
+
+
+def prepara(kr):
+    """desenha um tipo numa direção em todas as cores e fases e guarda em pack_out/cache (o pack.py chama em paralelo)."""
+    kind, rumo = kr; arq = _arq(kind, rumo)
+    if os.path.exists(arq): return
+    fs = range(FASES) if rumo in RETAS else (1,)
+    a = np.stack([np.stack([np.asarray(_quadros(desenha(kind, c, GRAU[rumo], f)[0])) for c in TYPES[kind][1]]) for f in fs])      # fase, cor
+    os.makedirs(CACHE, exist_ok=True); tmp = '%s.%d.tmp' % (arq, os.getpid())
+    with open(tmp, 'wb') as f: np.savez_compressed(f, a=a)
+    os.replace(tmp, arq)
+    for v in os.listdir(CACHE):
+        if v.startswith('veic_%s_%s-' % kr) and v != os.path.basename(arq) and v.endswith('.npz'): os.remove(os.path.join(CACHE, v))
+
+
+TAREFAS = [(k, r) for k in TYPES for r in RUMOS]
+
+
+def outfit(kind, i, rumo):
+    """quadros de um outfit: 4 fases nas direções retas, 1 nas de curva."""
+    prepara((kind, rumo)); a = np.load(_arq(kind, rumo))['a']
+    return [Image.fromarray(q[i], 'RGBA') for q in a]
+
+
+def grupo_tam(kind, rumo):
+    """quadros de chão ocupados por um veículo estacionado."""
+    g = _modelo(kind, 0)[0]; n = 2 if g.L > 40 else 1
+    return (n, 1) if rumo in 'ew' else (1, n)
+
+
+def estacionado(kind, cores, rumo, fase=1):
+    """imagens de um grupo de quadros (linha a linha). Cada pixel fica no quadro onde está a parte do carro que ele mostra."""
+    nx, ny = grupo_tam(kind, rumo); g = _modelo(kind, fase)[0]
+    W, H = 32 * nx + 64, 32 * ny + 64; cx, cy = W - 16 * nx, H - 16 * ny
+    im, pos = desenha(kind, cores, GRAU[rumo], fase, (W, H), (cx, cy)); a = np.asarray(_quadros(im)); op = a[..., 3] > 0
+    b = camera(GRAU[rumo], kind.startswith('moto'))[1]; ix = np.clip(np.floor((pos[..., 0] + 16 * nx) / 32), 0, nx - 1).astype(int); iy = np.clip(np.floor((pos[..., 1] * b + 16 * ny) / 32), 0, ny - 1).astype(int)
+    borda = op & (pos == 0).all(-1)                                       # contorno: acompanha o vizinho de dentro
+    from scipy.ndimage import distance_transform_edt
+    den = op & ~borda; idx = distance_transform_edt(~den, return_indices=True)[1]; ix, iy = ix[idx[0], idx[1]], iy[idx[0], idx[1]]
+    out = []
+    for j in range(ny):
+        for i in range(nx):
+            q = np.zeros((96, 96, 4), np.uint8); x1, y1 = W - 32 * (nx - 1 - i), H - 32 * (ny - 1 - j)
+            s = np.where((op & (ix == i) & (iy == j))[..., None], a, 0); r = s[max(0, y1 - 96):y1, max(0, x1 - 96):x1]
+            q[96 - r.shape[0]:, 96 - r.shape[1]:] = r; out.append(Image.fromarray(q, 'RGBA'))
+    return out
+
+
+def quadro_estacionado(chave, rumo, i):
+    """um quadro do grupo carro_<chave>_<rumo> (o pack.py pede cada um em separado)."""
+    _, kind, cores, _ = next(p for p in PARKED if p[0] == chave); k = (chave, rumo)
+    if k not in _EST: _EST.clear(); _EST[k] = _corta(estacionado(kind, cores, rumo))
+    return _EST[k][i]
+
+
+_EST = {}
+
+
+def _corta(ims):
+    """menor número de quadros comum que contém todas as imagens (âncora embaixo à direita)."""
+    a = [np.asarray(q) for q in ims]; w = h = 1
+    for q in a:
+        ys, xs = np.nonzero(q[..., 3])
+        if len(ys): w = max(w, -(-(q.shape[1] - xs.min()) // 32)); h = max(h, -(-(q.shape[0] - ys.min()) // 32))
+    return [Image.fromarray(q[-h * 32:, -w * 32:].copy(), 'RGBA') for q in a]
+
+
+def item_sprite(kind, cores, facing, lift=None, frame=1):
+    """item antigo de um quadro só (car_<cor>_east/south): a mesma arte, com a frente na borda do quadro."""
+    ang = 0 if facing == 'east' else 90; W, H = (96, 64) if facing == 'east' else (64, 96); g = _modelo(kind, frame)[0]
+    ox, oy = desloca(ang, g.L, g.W, kind.startswith('moto'))
+    return _quadros(desenha(kind, cores, ang, frame, (W, H), (W - 16 + ox, H - 16 + oy), lift)[0])
+
+
+# ------------------------------------------------------------------ prévia
+def _asfalto(w, h):
+    r = np.random.RandomState(3); a = np.zeros((h, w, 4), np.uint8)
+    a[..., :3] = np.clip(np.array([31, 34, 41]) + r.randint(-4, 5, (h, w, 1)), 0, 255); a[..., 3] = 255
+    return Image.fromarray(a, 'RGBA')
+
+
+def preview(out_dir):
+    """veiculos_catalogo.png: um veículo de cada tipo nas 4 direções retas e nas 4 diagonais."""
+    os.makedirs(out_dir, exist_ok=True); cel = 104; us = [(k, 0) for k in TYPES]; rs = ('e', 'se', 's', 'sw', 'w', 'nw', 'n', 'ne')
+    fo = _asfalto(cel * len(rs) + 130, cel * len(us))
     from PIL import ImageDraw
-    d = ImageDraw.Draw(sheet)
-    gif_frames = []
-    for row, kind in enumerate(kinds):
-        frames, anim = outfit_frames(kind)
-        cols = C(*SAMPLE[kind])
-        d.text((6, row * cell + 50), kind, fill=(230, 230, 240))
-        for j, dname in enumerate(DIRS):
-            for k, f in enumerate((0, 2)):
-                bg = _asphalt(96, 96)
-                img = colorize(*frames[f][j], cols)
-                bg.alpha_composite(img)
-                sheet.alpha_composite(bg, (160 + (j * 2 + k) * cell, row * cell + 8))
-    sheet.convert('RGB').save(os.path.join(out_dir, 'veiculos_catalogo.png'))
-    if not gif:
-        return
-    # animação: 3 veículos andando para leste e um para o sul, como o cliente interpola (passo de 158 ms)
-    show = ['taxi', 'esportivo', 'moto_esportiva', 'viatura']
-    fr = {k: outfit_frames(k)[0] for k in show}
-    step_ms, fps = 158, 30
-    for t in range(0, 158 * 12, 1000 // fps):
-        bg = _asphalt(32 * 12, 32 * 8)
-        for i, k in enumerate(show[:3]):
-            s = t / step_ms
-            tile = int(s); frac = s - tile
-            phase = 1 + int((t / (step_ms / 3))) % 3
-            img = colorize(*fr[k][phase][1], C(*SAMPLE[k]))
-            x = (tile + frac) * 32 - 64; y = i * 64 + 64 - 96 + 32
-            bg.alpha_composite(img, (int(x), int(y)))
-        s = t / step_ms; phase = 1 + int((t / (step_ms / 3))) % 3
-        img = colorize(*fr['viatura'][phase][2], C(*SAMPLE['viatura']))
-        bg.alpha_composite(img, (32 * 9 - 64, int(s * 32 * 0.5) - 64))
-        gif_frames.append(bg.convert('P', palette=Image.ADAPTIVE))
-    gif_frames[0].save(os.path.join(out_dir, 'veiculos_animacao.gif'), save_all=True, append_images=gif_frames[1:],
-                       duration=1000 // fps, loop=0)
+    d = ImageDraw.Draw(fo)
+    for j, (k, i) in enumerate(us):
+        d.text((6, j * cel + 46), TYPES[k][0], fill=(230, 230, 240))
+        for q, r in enumerate(rs): fo.alpha_composite(desenha(k, TYPES[k][1][i], GRAU[r], 1)[0], (130 + q * cel, j * cel + 4))
+    fo.convert('RGB').save(os.path.join(out_dir, 'veiculos_catalogo.png'))
 
 
 if __name__ == '__main__':
     here = os.path.dirname(os.path.abspath(__file__))
-    preview(os.path.join(os.path.dirname(here), 'mapa_out'))
-    print('ok')
+    preview(os.path.join(os.path.dirname(here), 'mapa_out')); print('ok')

@@ -302,7 +302,7 @@ npc_xml('A Oraculo', 'A Oraculo', 'neon_a_oraculo.lua', (136, 0, 82, 0, 0, 0),
         'Entre, |PLAYERNAME|. Eu sei, eu sei... voce veio perguntar do {futuro}. Aceita um {biscoito}?', radius=r)
 SPAWNS.append(('A Oraculo', pos, r))
 
-hangar = V.spot('Hangar do Nabucodonosor', 'any', z=8)
+hangar = V.spot('Convés do Nabucodonosor', 'any', z=8)
 temple = G.TEMPLE_POS
 pos, r = V.SPOTS['Morfeu']
 w('data/npc/scripts/neon_morfeu.lua', LIB + HEAD + talk([
@@ -459,6 +459,18 @@ shop_npc('Sarja', (131, 0, 94, 94, 114, 2),
          chat=[(['blindagem', 'armadura'], 'Placa, malha, kevlar de sucata. Tudo testado na Arena ali do lado.'),
                (['arena'], 'A Arena Pacifica e minha melhor cliente. E minha melhor propaganda.')],
          voices=[('Blindagem nova! Volte pra casa inteiro!', 45, 30000)])
+shop_npc('Kaji', (134, 0, 94, 59, 76, 0),
+         'Forja Kaji, |PLAYERNAME|. Aco dobrado mil vezes, preco dobrado so uma. {armas} e {protecao} para comecar bem. Diga {trade}.',
+         buy=[(['sword', 'espada'], 2376, 85, 'sword'), (['axe', 'machado'], 2386, 20, 'axe'), (['mace', 'maca'], 2398, 90, 'mace'),
+              (['spear', 'lanca'], 2389, 9, 'spear'), (['throwing knife'], 2410, 5, 'throwing knife'), (['bow', 'arco'], 2456, 400, 'bow'),
+              (['arrow', 'flecha'], 2544, 3, 'arrow'), (['bolt'], 2543, 4, 'bolt'), (['wooden shield', 'escudo'], 2512, 15, 'wooden shield'),
+              (['leather helmet'], 2461, 12, 'leather helmet'), (['leather armor'], 2467, 35, 'leather armor'),
+              (['leather legs'], 2649, 10, 'leather legs'), (['leather boots'], 2643, 10, 'leather boots')],
+         sell=[(['sword'], 2376, 25, 'sword'), (['axe'], 2386, 7, 'axe'), (['mace'], 2398, 30, 'mace'), (['bow'], 2456, 100, 'bow')],
+         chat=[(['armas', 'arma'], 'O basico, bem afiado. Para bestas e laminas de fogo, procure o Pan na Oficina dos Nomades, no Kabuki.'),
+               (['protecao', 'armadura'], 'Couro e madeira. Blindagem de verdade e com a Sarja, na Couraca Neon, ao lado da Arena.'),
+               (['job', 'forja', 'katana'], 'As katanas atras de mim nao estao a venda. Elas escolhem o dono, nao o contrario.')],
+         voices=[('Aco de verdade, nao impressao 3D!', 40, 30000)])
 simple_npc('Sensei Kuro', (134, 0, 94, 0, 114, 0), 'Dojo Neon. Respire, |PLAYERNAME|. Quer saber do {treino}?', [
     (['treino', 'bonecos', 'treinar'], 'Os bonecos de combate ficam nas cabines do fundo: um de cada lado, voce no meio. Eles nao cansam, nao morrem e quase nao batem. Seus bracos e sua mente, sim.'),
     (['regra', 'regras'], 'Uma cabine por pessoa. Sem magia de area. Quem perturba o treino dos outros sai do dojo.'),
@@ -500,27 +512,36 @@ TRAINER_KINDS = ['Trainer Fire', 'Trainer Ice', 'Trainer Earth', 'Trainer Ghost'
 MONSTERS = [(TRAINER_KINDS[(i // 2) % len(TRAINER_KINDS)], p) for i, p in enumerate(V.TRAINERS)]
 
 # ------------------------------------------------------------------ vehicles
-import vehicles as VH
-GROUND_SPEED = 110            # todas as faixas são de asfalto ROADG (neon5 confere); o cliente anima 1000*110/speed ms
-VEH_SPEED = 700               # mesma velocidade para todos: em comboio o de trás segue o da frente sem engasgar
+import vehicles as VH, traffic_sim as TS
 ROUTES_LUA = 'local ROUTES = {\n' + ''.join(
     f"\t{r} = {{{', '.join(lpos((G.X0 + x, G.Y0 + y, 7)) for x, y in pts)}}},\n" for r, pts in V.ROUTES.items()) + '}\n'
-# outfit normal -> outfits de curva (vista diagonal por um passo na esquina)
-TURN_LUA = 'local TURN = {\n' + ''.join(
-    f"\t[{LOOK['v_' + k]}] = {{" + ', '.join(f"{dn} = {LOOK['vd_%s_%s' % (k, dn)]}" for dn in VH.DIAG) + "},\n"
-    for k in VH.TYPES) + '}\n'
-w('data/npc/scripts/neon_veiculo.lua', ROUTES_LUA + TURN_LUA + f"""-- Veiculos de Neon City: cada carro tem o seu proprio laco de passos (addEvent) e anda um quadro a cada
--- 1000 * {GROUND_SPEED} / velocidade ms, o mesmo tempo que o cliente leva para animar o passo: o carro desliza sem parar
--- entre um quadro e outro. Mantem um quadro livre ate o veiculo da frente, buzina para jogadores na pista e, se ficar
--- preso atras de outra coisa por muito tempo (cruzamento travado), pula para frente.
+w('data/npc/scripts/neon_veiculo.lua', ROUTES_LUA + f"""-- Veiculos de Neon City. Cada carro tem o seu laco de passos (addEvent) e anda um quadro a cada {TS.STEP_MS} ms.
+--
+-- Ritmo: o servidor so envia os movimentos ao cliente em lotes de {TS.LOTE} ms (evento de 50 ms que o relogio do Windows, que
+-- anda de 15,6 em 15,6 ms, arredonda). O passo dura exatamente 3 lotes e a curva 6, e a velocidade faz a animacao do cliente
+-- durar o mesmo: o carro desliza sem parar entre um quadro e outro. Com outro tempo os passos chegam ora adiantados, ora
+-- atrasados, e o carro treme. Os atrasos pedidos ao addEvent ficam no meio da batida do relogio ({TS.STEP_DELAY} vira {TS.STEP_MS}).
+--
+-- Desenho: cada carro tem 16 outfits seguidos, um para cada rumo de 22,5 em 22,5 graus (0 = leste, 4 = sul, 8 = oeste,
+-- 12 = norte). O outfit tem a MESMA imagem nas 4 direcoes: o que aparece na tela depende so do rumo escolhido aqui, nunca
+-- da direcao que o servidor ou o cliente derem a criatura.
+-- Curva: um unico passo na diagonal, do quadro antes da esquina para o quadro depois dela, mais devagar ({TS.TURN_MS:.0f} ms),
+-- trocando o rumo a cada terco do caminho (22,5, 45 e 67,5 graus).
+-- Carroceria: ocupa o quadro da criatura e mais um (o da esquerda no eixo leste-oeste, o de cima no eixo norte-sul).
+-- NEON_ROAD guarda quem cobre cada quadro; nenhum carro entra em quadro coberto e sempre sobra um livre entre eles.
 NEON_CARS = NEON_CARS or {{}}
-local GROUND_SPEED = {GROUND_SPEED}
-local MARGIN = 4           -- ms a mais por passo: o passo seguinte nunca chega antes da animacao do anterior acabar
-local RETRY = 50           -- ms entre tentativas com a frente ocupada
-local HONK_AFTER = 1200    -- ms parado por um jogador antes da primeira buzina
+NEON_ROAD = NEON_ROAD or {{}}
+local SPEED, TURN_SPEED = {TS.SPEED}, {TS.TURN_SPEED}
+local STEP, ARC = {TS.STEP_DELAY}, {TS.ARC_DELAY}      -- atraso pedido para o passo reto e para cada terco da curva
+local RETRY = {TS.RETRY_DELAY}            -- entre tentativas com a frente ocupada
+local HONK_AFTER = 1200     -- ms parado por um jogador antes da primeira buzina
 local HONK_EVERY = 6000
-local JUMP_AFTER = 10000   -- ms preso atras de algo que nao e jogador
+local JAM_AFTER = {TS.JAM_AFTER}      -- ms: cruzamento travado (um espera o outro) se desfaz
+local JUMP_AFTER = {TS.JUMP_AFTER}    -- ms preso atras de algo que nao e jogador nem carro
 local HORN = {{'BIIIIP! Sai da pista, choom!', 'Ei! Isso aqui e via expressa!', '*buzina em neon*', 'Quer virar enfeite de capo?', 'FOOOOM FOOOOM!'}}
+local RUMO = {{[EAST] = 0, [SOUTH] = 4, [WEST] = 8, [NORTH] = 12}}
+local DIAG = {{[EAST] = {{[SOUTH] = SOUTHEAST, [NORTH] = NORTHEAST}}, [WEST] = {{[SOUTH] = SOUTHWEST, [NORTH] = NORTHWEST}},
+	[SOUTH] = {{[EAST] = SOUTHEAST, [WEST] = SOUTHWEST}}, [NORTH] = {{[EAST] = NORTHEAST, [WEST] = NORTHWEST}}}}
 
 local function dirTo(p, t)
 	if t.x > p.x then return EAST elseif t.x < p.x then return WEST elseif t.y > p.y then return SOUTH end
@@ -537,7 +558,7 @@ local function between(v, a, b)
 	return v >= math.min(a, b) and v <= math.max(a, b)
 end
 
--- os proximos n quadros ao longo da rota (dobra as esquinas), com o vertice-alvo de cada passo
+-- os proximos n quadros ao longo da rota (dobra as esquinas), com o vertice-alvo de cada um
 local function path(R, nxt, p, n)
 	local out = {{}}
 	local q = p
@@ -554,28 +575,78 @@ local function path(R, nxt, p, n)
 	return out
 end
 
--- curva em 3 etapas (reto -> 45 graus -> reto): o passo da esquina usa o outfit da diagonal, que tem a MESMA imagem
--- nas 4 direcoes (a imagem nao depende da direcao que o cliente atribui a criatura naquele instante, que era a
--- causa do "flick"). A troca de outfit sai ANTES do passo, entao a animacao do passo da esquina ja e a diagonal; o
--- outfit normal volta antes do passo seguinte (ja na direcao nova).
-local DIAG = {{[NORTH] = {{[EAST] = 'ne', [WEST] = 'nw'}}, [SOUTH] = {{[EAST] = 'se', [WEST] = 'sw'}},
-	[EAST] = {{[NORTH] = 'ne', [SOUTH] = 'se'}}, [WEST] = {{[NORTH] = 'nw', [SOUTH] = 'sw'}}}}
-
-local function setLook(cid, lt)
-	local o = getCreatureOutfit(cid)
-	if o and lt and o.lookType ~= lt then
-		o.lookType = lt
-		doCreatureChangeOutfit(cid, o)
+local function setLook(cid, st, rumo)
+	if st.rumo ~= rumo then
+		st.rumo = rumo
+		doCreatureChangeOutfit(cid, {{lookType = st.base + rumo, lookHead = 0, lookBody = 0, lookLegs = 0, lookFeet = 0, lookAddons = 0}})
 	end
 end
 
--- outfit para o passo na direcao d: diagonal se o carro esta dobrando a esquina, senao o normal
-local function lookFor(st, d)
-	if st.turn and st.dir and d ~= st.dir then
-		local dn = DIAG[st.dir] and DIAG[st.dir][d]
-		if dn and st.turn[dn] then return st.turn[dn] end
+-- (setCreatureSpeed derruba este servidor quando a criatura nao e jogador: usar sempre doChangeSpeed)
+local function setSpeed(cid, st, v)
+	if st.speed ~= v then
+		st.speed = v
+		local dif = v - getCreatureSpeed(cid)
+		if dif ~= 0 then doChangeSpeed(cid, dif) end
 	end
-	return st.base
+end
+
+local function key(x, y)
+	return x * 65536 + y
+end
+
+-- marca os dois quadros cobertos pela carroceria (p = quadro da criatura, d = direcao)
+local function cover(cid, st, p, d)
+	if st.k1 then
+		if NEON_ROAD[st.k1] == cid then NEON_ROAD[st.k1] = nil end
+		if NEON_ROAD[st.k2] == cid then NEON_ROAD[st.k2] = nil end
+	end
+	if p then
+		st.k1 = key(p.x, p.y)
+		st.k2 = (d == EAST or d == WEST) and key(p.x - 1, p.y) or key(p.x, p.y - 1)
+		NEON_ROAD[st.k1] = cid
+		NEON_ROAD[st.k2] = cid
+	end
+end
+
+local function forget(cid)
+	local st = NEON_CARS[cid]
+	if st then
+		cover(cid, st, nil)
+		NEON_CARS[cid] = nil
+	end
+end
+
+-- outro carro cobrindo este quadro
+local function carAt(cid, pos)
+	local k = key(pos.x, pos.y)
+	local c = NEON_ROAD[k]
+	if not c or c == cid then return nil end
+	if NEON_CARS[c] and isCreature(c) then return c end
+	forget(c)
+	NEON_ROAD[k] = nil
+	return nil
+end
+
+local function creatureAt(cid, pos)
+	local c = getTopCreature(pos)
+	c = (c and c.uid and c.uid > 0) and c.uid or 0
+	return c ~= cid and c or 0
+end
+
+local function freeTile(cid, pos)
+	return creatureAt(cid, pos) == 0 and doTileQueryAdd(cid, pos) == RETURNVALUE_NOERROR
+end
+
+-- a fila de espera volta para mim? (cada carro do circulo espera o seguinte)
+local function gridlock(cid)
+	local c = NEON_CARS[cid].block
+	for i = 1, 40 do
+		if c == cid then return true end
+		if not c or not NEON_CARS[c] then return false end
+		c = NEON_CARS[c].block
+	end
+	return false
 end
 
 local function initCar(cid, route)
@@ -590,71 +661,87 @@ local function initCar(cid, route)
 			break
 		end
 	end
-	local speed = getCreatureSpeed(cid)
-	if not speed or speed <= 0 then speed = tonumber(getNpcParameter('speed')) or {VEH_SPEED} end
-	local o = getCreatureOutfit(cid)
-	local base = o and o.lookType or 0
-	if TURN[base] == nil then          -- religado no meio de uma curva: volta ao outfit normal
-		for b, t in pairs(TURN) do
-			for _, lt in pairs(t) do
-				if lt == base then base = b end
-			end
-		end
-		setLook(cid, base)
-	end
-	return {{route = route, nxt = nxt, wait = 0, honkAt = HONK_AFTER, gen = 0, last = os.time(),
-		stepms = math.ceil(1000 * GROUND_SPEED / speed) + MARGIN, base = base, turn = TURN[base]}}
-end
-
-local function creatureAt(pos)
-	local c = getTopCreature(pos)
-	return (c and c.uid and c.uid > 0) and c.uid or 0
-end
-
-local function freeTile(cid, pos)
-	return creatureAt(pos) == 0 and doTileQueryAdd(cid, pos) == RETURNVALUE_NOERROR
+	local st = {{route = route, nxt = nxt, wait = 0, honkAt = HONK_AFTER, gen = 0, last = os.time(), base = tonumber(getNpcParameter('look'))}}
+	local d = path(R, nxt, p, 1)[1].dir
+	setSpeed(cid, st, SPEED)
+	setLook(cid, st, RUMO[d])
+	cover(cid, st, p, d)
+	return st
 end
 
 -- um passo; devolve o atraso ate o proximo (nil = o carro sumiu)
 local function stepCar(cid, st)
 	if not isCreature(cid) then
-		NEON_CARS[cid] = nil
+		forget(cid)
 		return nil
 	end
+	if st.arc then                    -- no meio da curva: so avanca o desenho
+		local a = st.arc
+		a.i = a.i + 1
+		setLook(cid, st, (a.from + a.sign * a.i) % 16)
+		if a.i == 3 then st.arc = nil end
+		return ARC
+	end
+	setSpeed(cid, st, SPEED)
 	local R = ROUTES[st.route]
 	local p = getThingPosition(cid)
-	local P = path(R, st.nxt, p, 3)
-	local ahead2 = creatureAt(P[2].pos)
-	if not (ahead2 ~= cid and NEON_CARS[ahead2]) then      -- um quadro livre entre este e o veiculo da frente
-		setLook(cid, lookFor(st, P[1].dir))
-		doMoveCreature(cid, P[1].dir, 16)
+	local P = path(R, st.nxt, p, 6)
+	local d, d2 = P[1].dir, P[2].dir
+	local n = d2 ~= d and 2 or 1                                -- quadros deste passo (2 = curva, na diagonal)
+	local reach = n + ((d2 == WEST or d2 == NORTH) and 1 or 0)  -- ate onde vai a frente do carro depois do passo
+	setLook(cid, st, RUMO[d])
+	local car, who = nil, 0
+	for k = 1, reach + 1 do
+		car = carAt(cid, P[k].pos)
+		if car then break end
+	end
+	for k = 1, reach do
+		who = creatureAt(cid, P[k].pos)
+		if who > 0 then break end
+	end
+	st.block = car
+	if car and st.wait >= JAM_AFTER and gridlock(cid) then car = nil end
+	if not car and who == 0 then
+		if n == 1 then
+			doMoveCreature(cid, d, 16)
+		elseif freeTile(cid, P[2].pos) then
+			local from, to = RUMO[d], RUMO[d2]
+			local sign = (to - from) % 16 == 4 and 1 or -1
+			setLook(cid, st, (from + sign) % 16)
+			setSpeed(cid, st, TURN_SPEED)
+			doMoveCreature(cid, DIAG[d][d2], 16)
+			st.arc = {{i = 1, from = from, sign = sign}}
+		end
 		local np = getThingPosition(cid)
 		if np.x ~= p.x or np.y ~= p.y then
-			st.dir = P[1].dir
-			st.nxt = P[1].nxt
+			st.nxt = P[n].nxt
 			st.wait = 0
+			st.block = nil
 			st.honkAt = HONK_AFTER
-			return st.stepms
+			cover(cid, st, np, d2)
+			return st.arc and ARC or STEP
 		end
+		st.arc = nil
+		setLook(cid, st, RUMO[d])
+		setSpeed(cid, st, SPEED)
 	end
 	st.wait = st.wait + RETRY
-	local who = creatureAt(P[1].pos)
 	if who > 0 and isPlayer(who) then
 		if st.wait >= st.honkAt then
 			doCreatureSay(cid, HORN[math.random(1, #HORN)], TALKTYPE_MONSTER_YELL)
 			st.honkAt = st.wait + HONK_EVERY
 		end
-	elseif who > 0 and st.wait >= JUMP_AFTER then
-		-- colado em algo que nao sai (cruzamento travado, NPC na pista): pula para frente na rota.
-		-- Atras de um carro parado o quadro da frente fica livre (distancia), entao a fila nunca "fura".
-		for k = 2, 3 do
-			if freeTile(cid, P[k].pos) then
+	elseif not car and st.wait >= JUMP_AFTER then
+		-- preso atras de algo que nao sai (NPC ou criatura parada na pista): segue na rota logo depois do obstaculo
+		for k = 2, 5 do
+			if freeTile(cid, P[k].pos) and not carAt(cid, P[k].pos) and not carAt(cid, P[k + 1].pos) and P[k].dir == P[k + 1].dir then
 				doTeleportThing(cid, P[k].pos, true)
-				setLook(cid, st.base)
-				st.dir = P[k].dir
+				setLook(cid, st, RUMO[P[k].dir])
+				cover(cid, st, P[k].pos, P[k].dir)
 				st.nxt = P[k].nxt
 				st.wait = 0
-				return st.stepms
+				st.block = nil
+				return STEP
 			end
 		end
 	end
@@ -697,14 +784,15 @@ end
 """)
 VEH_COUNT = {}
 VEH_LIST = []
-for kind, route, pos in V.VEHICLES:
+for kind, route, pos, rumo in V.VEHICLES:
     n = VEH_COUNT.get(kind, 0)
     VEH_COUNT[kind] = n + 1
     name = VH.TYPES[kind][0]
-    head, body, legs, feet = VH.type_colors(kind, n)
     fname = f'Neon {name} {n + 1:02d}'
-    npc_xml(fname, name, 'neon_veiculo.lua', (LOOK['v_' + kind], head, body, legs, feet, 0), '...', radius=0,
-            speed=VEH_SPEED, extra_params=[('route', route), ('speed', str(VEH_SPEED))])
+    # walk: o servidor vira todo NPC parado para o sul a cada segundo quando walkinterval = 0 (Npc::onThink); com um intervalo
+    # enorme isso nunca acontece, e o raio 0 do spawn impede o passeio aleatório
+    npc_xml(fname, name, 'neon_veiculo.lua', LOOK[VH.look_key(kind, n, rumo)], '...', walk=2000000000,
+            speed=TS.SPEED, extra_params=[('route', route), ('look', str(LOOK[VH.look_key(kind, n, 'e')]))])
     SPAWNS.append((fname, pos, 0))
     VEH_LIST.append((fname, kind, route))
 
@@ -855,7 +943,7 @@ GLOBAL_XML = '\t<globalevent name="neonAmbiente" interval="1500" event="script" 
 # ------------------------------------------------------------------ spawns
 sp = ''
 for fname, (x, y, z), r in SPAWNS:
-    sp += f'\t<spawn centerx="{x}" centery="{y}" centerz="{z}" radius="{max(r, 1)}">\n\t\t<npc name="{xesc(fname)}" x="0" y="0" z="{z}" spawntime="60"/>\n\t</spawn>\n'
+    sp += f'\t<spawn centerx="{x}" centery="{y}" centerz="{z}" radius="{r}">\n\t\t<npc name="{xesc(fname)}" x="0" y="0" z="{z}" spawntime="60"/>\n\t</spawn>\n'
 for mname, (x, y, z) in MONSTERS:
     sp += f'\t<spawn centerx="{x}" centery="{y}" centerz="{z}" radius="1">\n\t\t<monster name="{xesc(mname)}" x="0" y="0" z="{z}" spawntime="60"/>\n\t</spawn>\n'
 open(os.path.join(OUT, 'neon_spawns.xml'), 'w', newline='\r\n').write(sp)

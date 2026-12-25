@@ -13,7 +13,6 @@ Prédios: build() aceita a planta como união de retângulos no padrão de room(
 fachadas recortadas com as peças certas de parede em todos os cantos (regras do CLAUDE.md).
 """
 import random, os, json
-from collections import deque
 
 rng = random.Random(7077)
 X0, Y0 = 15380, 15380
@@ -22,25 +21,11 @@ OUT = 6
 TOWN_ID, TOWN_NAME, DEPOT_ID = 104, 'Neon City', 104
 
 # ---------------- paleta (ids do servidor) ----------------
-ROAD = [10766, 10767, 10768, 10769, 10770, 10771, 10772, 10773, 10774]
-WALK = [30294, 30295, 30296, 30297, 30298, 30299, 30300]
-MARBLE = [407, 407, 407, 7351]
-GLASS = [27986, 27987, 27988, 27989, 27990]
-TEAL = [27632, 27633, 27634, 27635, 27636, 27637, 27638, 27639]
-WHITE = [9672, 22303, 26020]
-IRON = [9192, 9195, 9201, 9192, 9195]
-IRON_GREEN = [9199, 9200]
+ROAD = [10766, 10767, 10768, 10769, 10770, 10771, 10772, 10773, 10774]      # só marca "é rua": o neon_streets troca por asfalto
 HAZARD = 9198
-GLOW = 20292                      # grade metálica com brilho: SÓ em asfalto (conta como rua) ou dentro de prédio
-WASTE = [10846, 10847, 10848, 10849, 10850, 10851, 10852, 10853, 10854, 10855, 10856]
-WATER = [4608, 4609, 4610, 4611, 4612, 4613]
+GLOW = 20292                      # conta como rua no neon_streets: usar só em asfalto
 UP_STAIRS, DOWN_HOLE = 9573, 9574
-BRIDGE = [11856, 11857, 11858, 11859]      # piso de ponte
-GRATE = [29645, 29651]                      # grade metálica (passarelas, docas)
-ROOF_IRON = [9192, 9195, 9201]
-ROOF_TAR = [920]
-ROOF_GLASS = GLASS
-ROOF_TEAL = TEAL
+BRIDGE = [11856, 11857, 11858, 11859]      # piso de ponte de pedestre
 
 STYLES = {
     'iron': dict(h=[9210] * 6 + [9211, 9212, 9223, 26050, 26051, 26052, 26060],
@@ -48,33 +33,67 @@ STYLES = {
     'clean': dict(h=[9210], v=[9207], corner=9215, pole=9213),
     'tess': dict(h=[30308], v=[30309], corner=30310, pole=30311),
 }
+
+# ---------------- itens do pacote ----------------
+# O pack.py grava os ids em pack_out/ids.json (v12: pisos em textura 4x4, fachadas por família, paredes internas).
+_PIDS_PATH = os.environ.get('NEON_PACK_IDS')
+PIDS = json.load(open(_PIDS_PATH)) if _PIDS_PATH and os.path.exists(_PIDS_PATH) else {}
+DEPTH = 'f_corp_h' in PIDS
+assert DEPTH, 'rode com NEON_PACK_IDS apontando para o pack_out/ids.json da v12 (python tools/pack.py pack_out)'
+FAMS = sorted({k[2:-2] for k in PIDS if k.startswith('f_') and k.endswith('_h')})
+INTS = sorted({k[2:-2] for k in PIDS if k.startswith('i_') and k.endswith('_h')})
+for _f in FAMS:
+    STYLES['f_' + _f] = dict(h=[PIDS[f'f_{_f}_h']], v=[PIDS[f'f_{_f}_v']], corner=PIDS[f'f_{_f}_corner'], fac=_f, novo=True, quina=f'q_{_f}_')
+    for _k in 'gl':          # térreo: g_ = vitrine, l_ = parede de serviço
+        STYLES[f'{_k}_{_f}'] = dict(h=[PIDS[f'{_k}_{_f}_h']], v=[PIDS[f'{_k}_{_f}_v']], corner=PIDS[f'g_{_f}_corner'], fac=_f, novo=True, quina=f'q{_k}_{_f}_')
+    for _k in ('f_', 'g_', 'l_'):
+        STYLES[_k + _f].update(door_h=PIDS[f'd_{_f}_h'], door_v=PIDS[f'd_{_f}_v'])
+    STYLES['pb_' + _f] = dict(h=[PIDS[f'pb_{_f}_h']], v=[PIDS[f'pb_{_f}_v']], novo=True, baixo=True, par=_f)          # bordas norte e oeste
+    STYLES['pa_' + _f] = dict(h=[PIDS[f'pa_{_f}_h']], v=[PIDS[f'pa_{_f}_v']], novo=True, baixo=True, par=_f,
+                              **{q: PIDS[f'pa_{_f}_{q}'] for q in ('corner', 'pole', 'ne', 'sw')})
+for _f in INTS:
+    STYLES['i_' + _f] = dict(h=[PIDS[f'i_{_f}_h']], v=[PIDS[f'i_{_f}_v']], novo=True, door_h=PIDS[f'di_{_f}_h'], door_v=PIDS[f'di_{_f}_v'],
+                             **{q: PIDS[f'i_{_f}_{q}'] for q in ('corner', 'pole', 'ne', 'sw')})
+for _st, _k in (('branco', 'parede_branca'), ('balaustre', 'balaustre')):
+    STYLES[_st] = dict(h=[PIDS[f'{_k}_h']], v=[PIDS[f'{_k}_v']], corner=PIDS[f'{_k}_corner'], pole=PIDS[f'{_k}_pole'], baixo=_st == 'balaustre')
+ALIAS = {'tess': 'i_claro', 'iron': 'i_metal', 'clean': 'i_azulejo'}     # estilos antigos em divisórias
 ALL_H = set(i for st in STYLES.values() for i in st['h'])
 ALL_V = set(i for st in STYLES.values() for i in st['v'])
 
-# ---------------- v8: itens do pacote (fachadas com janelas, parapeito, laje, cobertura) ----------------
-# O pack.py grava os ids em pack_out/ids.json; sem pacote o gerador cai nas peças originais.
-_PIDS_PATH = os.environ.get('NEON_PACK_IDS')
-PIDS = json.load(open(_PIDS_PATH)) if _PIDS_PATH and os.path.exists(_PIDS_PATH) else {}
-DEPTH = 'fach_urb_h0' in PIDS
-PARAPET_COLOR = {'matrix': 'verde', 'core': 'ciano', 'chiba': 'roxo', 'chuva': 'rosa', 'murada': 'rosa', 'kabuki': 'amarelo',
-                 'mega': 'roxo', 'sprawl': 'amarelo', 'porto': 'ciano'}
-LAJE, LAJE_MX = list(ROOF_IRON), list(ROOF_GLASS)
-if DEPTH:
-    for _st in ('urb', 'mx'):
-        STYLES['fach_' + _st] = dict(h=[PIDS[f'fach_{_st}_h{i}'] for i in range(3)], v=[PIDS[f'fach_{_st}_v{i}'] for i in range(3)],
-                                     corner=PIDS[f'fach_{_st}_corner'], pole=PIDS[f'fach_{_st}_pole'])
-    for _c in set(PARAPET_COLOR.values()) | {'ciano'}:
-        STYLES['parap_' + _c] = dict(h=[PIDS[f'parap_{_c}_h']], v=[PIDS[f'parap_{_c}_v']], corner=PIDS[f'parap_{_c}_corner'],
-                                     pole=PIDS[f'parap_{_c}_pole'])
-    for _st, _k in (('branco', 'parede_branca'), ('balaustre', 'balaustre')):
-        if f'{_k}_h' in PIDS:
-            STYLES[_st] = dict(h=[PIDS[f'{_k}_h']], v=[PIDS[f'{_k}_v']], corner=PIDS[f'{_k}_corner'], pole=PIDS[f'{_k}_pole'])
-    LAJE = [PIDS['laje_0']] * 4 + [PIDS['laje_1'], PIDS['laje_2']]
-    LAJE_MX = [PIDS['laje_mx']]
-    ALL_H = set(i for st in STYLES.values() for i in st['h'])      # paredes novas também são estrutura
-    ALL_V = set(i for st in STYLES.values() for i in st['v'])
+
+def piso(t):
+    return [PIDS['p_' + t]]
+
+
+# as paletas antigas agora apontam para as texturas novas (nada de mosaico nem xadrez de piso)
+WALK = [PIDS['side_0']]
+MARBLE, GLASS, TEAL, WHITE = piso('granito'), piso('led'), piso('placa'), piso('azulejo')
+IRON, IRON_GREEN, WASTE, GRATE = piso('metal'), piso('concreto_escuro'), piso('terra'), piso('grade')
+WATER = [PIDS['p_agua']]
+ROOF_IRON, ROOF_TAR, ROOF_GLASS, ROOF_TEAL = ['brita'], ['zinco'], ['manta'], ['concreto_escuro']   # nomes de textura
+
+# aparência de cada distrito: família de fachada, paredes internas, telhado e térreo
+VISUAL = {
+    'core': dict(fam='corp', inner=('claro', 'escuro', 'metal'), roof='brita'),
+    'matrix': dict(fam='mx', inner=('mx',), roof='mxlaje'),
+    'chiba': dict(fam='urbano', inner=('escuro', 'rosa', 'azulejo'), roof='manta'),
+    'chuva': dict(fam='chuva', inner=('papel', 'madeira', 'escuro'), roof='manta'),
+    'murada': dict(fam='lata', inner=('metal', 'tijolo', 'azulejo'), roof='zinco'),
+    'kabuki': dict(fam='tijolo', inner=('tijolo', 'rosa', 'madeira'), roof='brita'),
+    'mega': dict(fam='mega', inner=('claro', 'azulejo', 'papel'), roof='brita'),
+    'sprawl': dict(fam='lata', inner=('metal', 'tijolo'), roof='zinco'),
+    'porto': dict(fam='porto', inner=('metal', 'claro'), roof='zinco'),
+}
 DOOR_H, DOOR_V = 9271, 9268
 
+# escadas e elevadores: tipo -> (peça de subir, abertura do andar de cima). O servidor troca de andar pelo atributo
+# floorchange do items.xml (north = sai em (x, y-1) no andar de cima; down = desce).
+ESCADA = {'caracol': (UP_STAIRS, DOWN_HOLE)}
+for _t in ('elevador', 'lance', 'rolante', 'madeira', 'alcapao', 'caracol'):
+    if f'esc_{_t}_sobe' in PIDS:
+        ESCADA[_t] = (PIDS[f'esc_{_t}_sobe'], PIDS[f'esc_{_t}_desce'])
+SOBE, DESCE = {a for a, _ in ESCADA.values()}, {b for _, b in ESCADA.values()}
+ESCADA_FAM = {'corp': 'elevador', 'mx': 'elevador', 'urbano': 'lance', 'mega': 'elevador', 'tijolo': 'lance', 'chuva': 'lance', 'lata': 'lance', 'porto': 'lance', 'vila': 'madeira'}
 STREET_LAMP = 1480
 LAMP_H = [23614, 2040]
 LAMP_V = [23612, 2038]
@@ -87,7 +106,7 @@ HOT_PIPES = [8649, 8650]
 JUNK = [28501, 3958, 3959]
 RUBBISH = [2223, 2224, 2241, 2242, 2243, 23670]
 CRATES = [1739, 7481, 7482, 7483, 1770, 7706]
-LOCKER = 21129
+LOCKER = PIDS.get('cofre_dados', 21129)        # armário do depot (v12: cofre de dados)
 MAILBOX = 2593
 COUNTER_DARK, COUNTER_GREEN = 16455, 16444
 STOOL, CHAIR_RED, CHAIR_GREEN = 27088, 1666, 1670
@@ -107,9 +126,12 @@ RAIL_H, RAIL_V = 1595, 1594               # guarda-corpo metálico (beira de can
 tiles = {}
 edges = {}
 styles = {}
+estilo = {}         # ((x,y,z), 'N'|'W') -> estilo daquele trecho de parede
+altura = {}         # ((x,y,z), 'W') -> andares acima da fachada leste (tamanho da sombra que ela joga na rua)
 doors = {}
 hangs = []
 keep_clear = set()
+pontas = set()      # chaves de quadros com a ponta de uma divisória (têm peça de parede, mas não estão em edges)
 inside = set()
 landmarks = []
 stations = []
@@ -155,8 +177,8 @@ def put(x, y, item, z=7):
 def free(x, y, z=7):
     k = key(x, y, z)
     t = tiles.get(k)
-    return (t is not None and t['ground'] is not None and not t['items'] and k not in edges
-            and (x, y, z) not in keep_clear and t['ground'] not in WATER and t['ground'] != DOWN_HOLE)
+    return (t is not None and t['ground'] is not None and not t['items'] and k not in edges and k not in pontas
+            and (x, y, z) not in keep_clear and t['ground'] not in WATER and t['ground'] not in DESCE)
 
 
 def put_free(x, y, item, z=7):
@@ -200,8 +222,19 @@ def scatter_pts(pts, items, n, z=7, rnd=None, cond=None):
 
 def edge(x, y, z, side, style):
     k = key(x, y, z)
+    style = ALIAS.get(style, style)
     edges.setdefault(k, set()).add(side)
     styles[k] = style
+    estilo[(k, side)] = style
+
+
+def unedge(x, y, z, side):
+    k = key(x, y, z)
+    if k in edges:
+        edges[k].discard(side)
+        if not edges[k]:
+            del edges[k]
+    estilo.pop((k, side), None)
 
 
 def landmark(name, x, y, z=7, ref=''):
@@ -213,6 +246,7 @@ def node(name, x, y):
 
 
 def sign(x, y, text, z=7, item=None):
+    """placa com texto (procura um tile livre em volta)."""
     if not free(x, y, z):
         for dx, dy in ((1, 0), (-1, 0), (2, 0), (-2, 0), (0, 1), (1, 1), (-1, 1), (0, -1)):
             if free(x + dx, y + dy, z):
@@ -224,24 +258,26 @@ def sign(x, y, text, z=7, item=None):
     return True
 
 
-def stairs(x, y, z):
-    """Escada em caracol do andar z para z-1 em (x,y). Chega-se em cima em (x, y-1)."""
-    put(x, y, UP_STAIRS, z)
-    ground(x, y, DOWN_HOLE, z - 1)
+def stairs(x, y, z, tipo='caracol'):
+    """Escada/elevador do andar z para z-1 em (x,y). Chega-se em cima em (x, y-1)."""
+    a, b = ESCADA.get(tipo, ESCADA['caracol'])
+    put(x, y, a, z)
+    ground(x, y, b, z - 1)
     keep_clear.update({(x, y + 1, z), (x, y - 1, z - 1), (x, y, z - 1), (x - 1, y, z), (x, y - 1, z)})
 
 
-def hole_down(x, y, z=7, floor_below=IRON):
+def hole_down(x, y, z=7, floor_below=IRON, tipo='lance'):
     """Buraco/escada para o subsolo: desce em (x,y,z) -> sobe em (x,y,z+1); sai embaixo em (x, y+1)."""
+    a, b = ESCADA.get(tipo, ESCADA['caracol'])
     t = T(x, y, z)
     t['items'] = []
     edges.pop(key(x, y, z), None)
-    ground(x, y, DOWN_HOLE, z)
+    ground(x, y, b, z)
     if gnd(x, y + 1, z + 1) is None:
         ground(x, y + 1, floor_below, z + 1)
     if gnd(x, y, z + 1) is None:
         ground(x, y, floor_below, z + 1)
-    put(x, y, UP_STAIRS, z + 1)
+    put(x, y, a, z + 1)
     keep_clear.update({(x, y - 1, z), (x, y + 1, z + 1), (x, y, z)})
 
 
@@ -411,91 +447,153 @@ def can_build(rects, m=1, z=7, ok_grounds=None):
     return True
 
 
-def build(rects, z=7, floor=IRON, style='tess', doors_=(), pz=False, lamps=True, roof=ROOF_IRON,
-          floors=1, name=None, zone=None, upper_floor=None, roof_props=None, kind='generic', facade=None, parapet=None):
+def erode(base, U0, k):
+    """células do nível k: (x,y) de base cuja projeção (x-j, y-j), j = 1..k, continua dentro da planta U0. No cliente cada
+    andar sobe 32 px para cima-esquerda; assim o prédio inteiro cabe na própria planta e nunca cobre a rua."""
+    return {(x, y) for (x, y) in base if all((x - j, y - j) in U0 for j in range(1, k + 1))}
+
+
+def parede(U, x, y, side, fora, dentro):
+    """estilo do trecho: fachada nas faces sul e leste (as que a câmera vê), parede interna no resto."""
+    if side == 'N':
+        return fora if (x, y - 1) in U and (x, y) not in U else dentro
+    return fora if (x - 1, y) in U and (x, y) not in U else dentro
+
+
+def _conexo(s):
+    if not s:
+        return False
+    q = [next(iter(s))]; seen = set(q)
+    while q:
+        x, y = q.pop()
+        for p in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if p in s and p not in seen:
+                seen.add(p); q.append(p)
+    return len(seen) == len(s)
+
+
+def _tem_lance(baixo, cima):
+    """cabe uma escada entre os dois andares: degrau e chegada no de cima, saída no de baixo, sem partir o de cima."""
+    return any((x, y - 1) in cima and (x, y + 1) in baixo and _conexo(cima - {(x, y)}) for (x, y) in cima if (x, y) in baixo)
+
+
+def build(rects, z=7, floor=IRON, style=None, doors_=(), pz=False, lamps=True, roof=ROOF_IRON, floors=1, name=None, zone=None,
+          upper_floor=None, roof_props=None, kind='generic', facade=None, parapet=None, fam=None, inner=None, tower=None,
+          base='g', back='l', livre=False):
     """Prédio com planta = união de retângulos. doors_: [(lado, pos)] ou [(x, y)] em ponto de parede.
-    floors: andares visíveis (z, z-1, ...); o último recebe telhado (roof) por cima.
-    Profundidade (v8): os andares de cima usam a fachada com janelas (facade, padrão pela zona), o telhado de laje
-    ganha parapeito com neon na borda (parapet = cor, False = sem) e equipamentos de cobertura organizados.
-    Devolve dict com interior, paredes, portas e bbox."""
-    U = cells_of(rects)
-    inner, walls, eN, eW = footprint(U)
-    pts = inner | walls
-    # portas primeiro: prédio sem porta válida não é construído
+    floors: andares (z, z-1, ...). fam = família de fachada; inner = parede interna (nome de fachadas.INT).
+    tower = (andar, dx0, dy0, dx1, dy1) ou uma lista deles: a partir desse andar a planta encolhe (torre sobre
+    embasamento, pirâmide em degraus); o que sobra vira terraço com platibanda. base/back = 'g' (vitrine) ou 'l' (serviço) no térreo, faces sul / leste.
+    Devolve dict com interior por nível (levels), paredes, portas e bbox."""
+    vis = VISUAL.get(zone, VISUAL['core'])
+    fam = fam or vis['fam']
+    inner = inner or vis['inner'][(len(buildings) * 7) % len(vis['inner'])]
+    inner_st = inner if inner in STYLES else 'i_' + inner
+    recua = (lambda base_, k: base_) if livre else (lambda base_, k: erode(base_, U0, k))     # livre: torre sem recuo (farol, sobre a água)
+    U0 = cells_of(rects)
+    inner0, walls0, eN, eW = footprint(U0)
     dpos = []
     for d in doors_:
-        p = door_spot(inner, walls, eN, eW, d[0], d[1] if len(d) > 1 else None) if isinstance(d[0], str) else tuple(d)
-        if p is None or p not in walls:
-            if doors_ and not dpos and d is doors_[-1]:
-                return None
-            continue
-        dpos.append(p)
-    if doors_ and not dpos:
+        p = door_spot(inner0, walls0, eN, eW, d[0], d[1] if len(d) > 1 else None) if isinstance(d[0], str) else tuple(d)
+        if p is not None and p in walls0:
+            dpos.append(p)
+    if doors_ and not dpos:                       # prédio sem porta válida não é construído
         return None
-    flist = [z - i for i in range(floors)]
-    if DEPTH and facade is None:
-        facade = 'fach_mx' if zone == 'matrix' else 'fach_urb'
-    for zz in flist:
-        st_z = style if (zz == z or not DEPTH or not facade) else facade
-        for (x, y) in pts:
-            ground(x, y, floor if zz == z else (upper_floor or IRON), zz)
+    bases = [(0, U0)]
+    xs = [p[0] for p in U0]; ys = [p[1] for p in U0]
+    for (at, a, b_, c, d_) in ([tower] if tower and not isinstance(tower[0], tuple) else tower or ()):
+        bases.append((at, {(x, y) for (x, y) in U0 if min(xs) + a <= x <= max(xs) - c and min(ys) + b_ <= y <= max(ys) - d_}))
+    base_of = lambda k: [u for at, u in bases if at <= k][-1]
+    plan = []
+    for k in range(floors):
+        Uk = recua(base_of(k), k)
+        ik = footprint(Uk)[0] if Uk else set()
+        if k and (len(ik) < 9 or max(p[0] for p in ik) - min(p[0] for p in ik) < 2 or max(p[1] for p in ik) - min(p[1] for p in ik) < 2):
+            break                                  # não cabe mais um andar útil
+        if k and not (_conexo(ik) and _tem_lance(footprint(plan[-1])[0], ik)):
+            break                                  # a planta recuada partiu em pedaços ou não comporta a escada
+        plan.append(Uk)
+    floors = len(plan)
+    levels = {}
+    for k, Uk in enumerate(plan):
+        zz = z - k
+        ik, wk, eN, eW = footprint(Uk)
+        fg = floor if k == 0 else (upper_floor or floor)
+        for (x, y) in ik | wk:
+            ground(x, y, fg, zz)
             inside.add((x, y, zz))
+        fs, fe = (f'{base}_{fam}', f'{back}_{fam}') if k == 0 else ('f_' + fam, 'f_' + fam)
         for (x, y) in eN:
-            edge(x, y, zz, 'N', st_z)
+            edge(x, y, zz, 'N', parede(Uk, x, y, 'N', fs, inner_st))
         for (x, y) in eW:
-            edge(x, y, zz, 'W', st_z)
+            st = parede(Uk, x, y, 'W', fe, inner_st)
+            edge(x, y, zz, 'W', st)
+            if st == fe:
+                altura[(key(x, y, zz), 'W')] = floors - k
+        levels[zz] = dict(inner=ik, walls=wk, cells=Uk, kind='piso')
     if pz:
-        for (x, y) in inner:
+        for (x, y) in inner0:
             T(x, y, z)['pz'] = True
     dl = []
     for (x, y) in dpos:
-        typ = 'N' if (x, y) in eN else 'W'
+        typ = 'N' if key(x - 1, y, z) in edges and 'N' in edges[key(x - 1, y, z)] else 'W'
         doors[key(x, y, z)] = typ
-        if typ == 'N':
-            keep_clear.add((x, y - 1, z)); keep_clear.add((x, y + 1, z))
-        else:
-            keep_clear.add((x - 1, y, z)); keep_clear.add((x + 1, y, z))
+        keep_clear.update({(x, y - 1, z), (x, y + 1, z)} if typ == 'N' else {(x - 1, y, z), (x + 1, y, z)})
         if pz:
             T(x, y, z)['pz'] = True
         dl.append((x, y, typ))
-    if lamps and z == 7:
-        for (x, y) in eN:
-            if (x, y - 1) in inner and (x, y + 1) not in pts and x % 4 == 2 and rng.random() < 0.7:
-                hangs.append((key(x, y, z), 'N'))
-        for (x, y) in eW:
-            if (x - 1, y) in inner and (x + 1, y) not in pts and y % 4 == 2 and rng.random() < 0.5:
-                hangs.append((key(x, y, z), 'W'))
+    # terraços e telhado: tudo que o andar de baixo cobre e o de cima não ocupa vira laje com platibanda
     top = z - floors
+    tex = roof if isinstance(roof, str) else (vis['roof'] if roof in (ROOF_IRON, ROOF_GLASS, ROOF_TEAL, ROOF_TAR) else None)
     if roof:
-        slab = DEPTH and kind != 'temple' and (roof is ROOF_IRON or roof is ROOF_GLASS or roof is ROOF_TEAL)
-        if slab:
-            roof = LAJE_MX if zone == 'matrix' else LAJE
-        for (x, y) in pts:
-            ground(x, y, roof, top)
-            inside.add((x, y, top))
-        if slab and parapet is not False:
-            pst = 'parap_' + (parapet or PARAPET_COLOR.get(zone, 'ciano'))
+        rg = piso(tex) if tex else roof
+        pst, pno = 'pa_' + (parapet or fam), 'pb_' + (parapet or fam)
+        for k in range(1, floors + 1):
+            Up = recua(base_of(k - 1), k)
+            Uk = plan[k] if k < floors else set()
+            R_ = Up - Uk
+            if not R_:
+                continue
+            zz = z - k
+            ir, wr, eN, eW = footprint(R_)
+            borda = footprint(Uk)[0] | footprint(Uk)[1] if Uk else set()
+            for (x, y) in (ir | wr) - borda:
+                ground(x, y, rg, zz)
+                inside.add((x, y, zz))
             for (x, y) in eN:
-                edge(x, y, top, 'N', pst)
+                if (key(x, y, zz), 'N') not in estilo and parapet is not False:
+                    edge(x, y, zz, 'N', pst if (x, y - 1) in R_ else pno)
             for (x, y) in eW:
-                edge(x, y, top, 'W', pst)
-        if roof_props is not False:
-            rooftop(inner, top, roof_props, floors=floors)
+                if (key(x, y, zz), 'W') not in estilo and parapet is not False:
+                    edge(x, y, zz, 'W', pst if (x - 1, y) in R_ else pno)
+            if k == floors:
+                levels[zz] = dict(inner=ir, walls=wr, cells=R_, kind='telhado')
+                sobe_teto = _conexo(ir) and _tem_lance(footprint(plan[-1])[0], ir)      # telhado mínimo fica só com equipamento
+            else:
+                levels[zz]['terraco'] = ir
+    pts = inner0 | walls0
     xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-    b = dict(name=name, zone=zone, kind=kind, inner=inner, walls=walls, doors=dl, floors=floors, z=z,
-             bbox=(min(xs), min(ys), max(xs), max(ys)), area=len(inner), roof=top if roof else None)
+    b = dict(name=name, zone=zone, kind=kind, inner=inner0, walls=walls0, doors=dl, floors=floors, z=z, levels=levels, fam=fam,
+             inner_st=inner_st, bbox=(min(xs), min(ys), max(xs), max(ys)), area=len(inner0),
+             roof=top if roof and top in levels and sobe_teto else None, tower=tower, roof_props=roof_props)
     buildings.append(b)
     return b
 
 
+def nivel(b, z):
+    """tiles do interior do prédio no andar z (vazio se o prédio não tem esse andar)."""
+    return b['levels'][z]['inner'] if z in b['levels'] else set()
+
+
 def _has_up(inner, z):
-    return any(any(i == UP_STAIRS for i in T(x, y, z)['items']) for (x, y) in inner if key(x, y, z) in tiles)
+    return any(any(i in SOBE for i in T(x, y, z)['items']) for (x, y) in inner if key(x, y, z) in tiles)
 
 
 def _walk_in(p, z, block=()):
-    t = tiles.get(key(p[0], p[1], z))
-    return not (t is None or t['ground'] is None or t['ground'] == DOWN_HOLE or t['items'] or key(p[0], p[1], z) in edges
-                or p in block)
+    k = key(p[0], p[1], z)
+    t = tiles.get(k)
+    return not (t is None or t['ground'] is None or t['ground'] in DESCE or t['items'] or k in pontas
+                or (k in edges and k not in doors) or p in block)
 
 
 def _reach_inside(inner, starts, z, block=()):
@@ -514,6 +612,35 @@ def _reach_inside(inner, starts, z, block=()):
     return seen
 
 
+def porta_terraco_todos():
+    return sum(porta_terraco(b) for b in buildings)
+
+
+def porta_terraco(b):
+    """porta do andar da torre para o terraço do embasamento (o terraço também precisa ser alcançável)."""
+    n = 0
+    for z, lv in b['levels'].items():
+        ter = lv.get('terraco')
+        if not ter:
+            continue
+        cand = []
+        for (x, y) in lv['walls']:
+            k = key(x, y, z)
+            if any(i in SOBE for i in T(x, y, z)['items']):
+                continue
+            if (x, y - 1) in lv['inner'] and (x, y + 1) in ter and ((X0 + x - 1, Y0 + y, z), 'N') in estilo and ((X0 + x, Y0 + y, z), 'N') in estilo:
+                cand.append((0, abs(x - sum(p[0] for p in lv['inner']) / len(lv['inner'])), x, y, 'N'))
+            if (x - 1, y) in lv['inner'] and (x + 1, y) in ter and ((X0 + x, Y0 + y - 1, z), 'W') in estilo and ((X0 + x, Y0 + y, z), 'W') in estilo:
+                cand.append((1, abs(y - sum(p[1] for p in lv['inner']) / len(lv['inner'])), x, y, 'W'))
+        if cand:
+            _, _, x, y, typ = min(cand)
+            doors[key(x, y, z)] = typ
+            keep_clear.update({(x, y - 1, z), (x, y + 1, z)} if typ == 'N' else {(x - 1, y, z), (x + 1, y, z)})
+            lv['porta_terraco'] = (x, y, typ)
+            n += 1
+    return n
+
+
 def connect_floors(roofs=True):
     """Escadas em todo prédio de 2+ andares: térreo -> 1º -> ... -> último andar e, com roofs, até o telhado
     (alçapão na laje, dentro da platibanda). Uma escada por lance, em (x,y) diferentes a cada andar (nunca
@@ -522,117 +649,68 @@ def connect_floors(roofs=True):
     Devolve (lances criados, [prédios onde algum lance não coube])."""
     made, fails = 0, []
     for b in buildings:
-        if b['floors'] < 2 or b.get('kind') == 'temple':
+        if b['floors'] + (1 if b.get('roof') is not None else 0) < 2 or b.get('kind') == 'temple' or (b['floors'] < 2 and not b.get('subir')):
             continue
-        inner, z0 = b['inner'], b['z']
-        top_floor = z0 - b['floors'] + 1
-        levels = list(range(z0, top_floor - 1, -1))            # andares de onde se sobe
+        z0 = b['z']
+        levels = [z0 - i for i in range(b['floors'])]
         if not (roofs and b.get('roof') is not None):
             levels = levels[:-1]
-        # pontos de partida no térreo: o lado de dentro de cada porta
-        starts = []
+        starts = []                                     # térreo: o lado de dentro de cada porta
         for (x, y, typ) in b['doors']:
             starts += [(x, y - 1), (x, y + 1)] if typ == 'N' else [(x - 1, y), (x + 1, y)]
         dx0 = sum(p[0] for p in starts) / max(1, len(starts)); dy0 = sum(p[1] for p in starts) / max(1, len(starts))
         for z in levels:
+            inner, acima = nivel(b, z), nivel(b, z - 1)
             if _has_up(inner, z):
-                ups = [(x, y) for (x, y) in inner if any(i == UP_STAIRS for i in T(x, y, z)['items'])]
+                ups = [(x, y) for (x, y) in inner if any(i in SOBE for i in T(x, y, z)['items'])]
                 starts = [(x, y - 1) for (x, y) in ups]
                 continue
             best = None
             for attempt in (0, 1):
                 if attempt == 1:
-                    if best is not None or len(inner) > 30:
+                    if best is not None or b.get('name'):
                         break
-                    # barraco/quiosque minúsculo lotado de mercadoria: tira a mercadoria para caber a escada
-                    for (x, y) in inner:
+                    for (x, y) in inner | acima:        # andar lotado: tira a mobília para caber a escada
                         for zz in (z, z - 1):
                             t = tiles.get(key(x, y, zz))
                             if t and key(x, y, zz) not in edges:
-                                t['items'] = [i for i in t['items'] if i == UP_STAIRS]
+                                t['items'] = [i for i in t['items'] if i in SOBE]
                 region = _reach_inside(inner, starts, z)
-                best = _pick_stair(inner, region, z, dx0, dy0)
+                best = _pick_stair(inner, acima, region, z, dx0, dy0)
             if best is None:
                 fails.append((b.get('name') or b.get('kind'), b['bbox'], z))
                 break
             _, x, y = best
-            stairs(x, y, z)
+            stairs(x, y, z, b.get('escada') or ESCADA_FAM.get(b['fam'], 'caracol'))
             made += 1
             starts = [(x, y - 1)]
             dx0, dy0 = x, y
     return made, fails
 
 
-def _pick_stair(inner, region, z, dx0, dy0):
-    """melhor tile para a escada do andar z: degrau, saída do buraco (x,y+1) e chegada em cima (x,y-1) livres;
-    prefere encostar na parede e ficar longe da porta/da escada anterior."""
-    best = None
-    n_up = sum(1 for p in inner if _walk_in(p, z - 1))
+def _pick_stair(inner, acima, region, z, dx0, dy0):
+    """melhor tile para a escada do andar z: degrau, saída do buraco (x,y+1) e chegada em cima (x,y-1) livres.
+    A caixa de escada fica no canto sudeste (única quina que não muda de lugar quando os andares recuam), alternando dois
+    pontos da parede leste para nunca empilhar; sem espaço ali, vale a parede mais longe da entrada. A parede norte, que é
+    a vista principal da sala, fica livre para a cena."""
+    n_up = sum(1 for p in acima if _walk_in(p, z - 1))
+    x1 = max(p[0] for p in inner); y1 = max(p[1] for p in inner if p[0] == x1); y0 = min(p[1] for p in inner)
+    alvo = (x1, y1 - (1 if z % 2 else 4))
+    cand = []
     for (x, y) in sorted(region):
-        if (x, y - 1) not in inner or (x, y + 1) not in region:
+        if (x, y - 1) not in acima or (x, y) not in acima or (x, y + 1) not in region:
             continue
         if not free(x, y, z) or (x, y + 1, z) in keep_clear or T(x, y + 1, z)['items']:
             continue
         if not free(x, y, z - 1) or not free(x, y - 1, z - 1):
             continue
+        leste, oeste = (x + 1, y) not in inner, (x - 1, y) not in inner
+        cand.append((100 * ((x, y) == alvo) + 9 * leste + 6 * oeste + min(4, y - y0) + 0.5 * min(12, abs(x - dx0) + abs(y - dy0)), x, y))
+    for sc, x, y in sorted(cand, key=lambda c: (-c[0], c[1], c[2])):
         # a chegada lá em cima precisa dar acesso à maior parte do andar (o buraco desta escada não pode isolá-la)
-        up = _reach_inside(inner, [(x, y - 1)], z - 1, block={(x, y)})
-        if len(up) < max(2, 0.6 * (n_up - 1)):
-            continue
-        wall = ((x - 1, y) not in inner) + ((x + 1, y) not in inner)
-        score = wall * 6 + abs(x - dx0) + abs(y - dy0)
-        if best is None or score > best[0]:
-            best = (score, x, y)
-    return best
-
-
-def rooftop(inner, z, props=None, rnd=None, floors=1):
-    """Telhado vivo. Com o pacote v8 e sem lista própria: equipamentos em posições que fazem sentido — fila de
-    condensadoras junto à borda norte, caixa d'água no canto nordeste, antena no canto noroeste dos prédios altos e
-    claraboias no eixo dos telhados grandes. Com lista (props): o sorteio antigo (telhados andáveis da Murada)."""
-    rnd = rnd or rng
-    if props is None and DEPTH:
-        xs = [p[0] for p in inner]; ys = [p[1] for p in inner]
-        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-        cells = set(inner)
-
-        def put_roof(x, y, it):
-            t = tiles.get(key(x, y, z))
-            if (x, y) in cells and t is not None and not t['items'] and key(x, y, z) not in edges:
-                t['items'].append(it)
-                return True
-            return False
-        w, h = x1 - x0 + 1, y1 - y0 + 1
-        if w >= 4 and h >= 3:
-            n_ac = min(4, max(1, (w - 2) // 4))
-            for i in range(n_ac):
-                put_roof(x0 + 1 + i * 3, y0 + 1, PIDS['ar_cond'])
-        if w * h >= 36:
-            put_roof(x1 - 1, y0 + 1, PIDS['caixa_agua'])
-        if floors >= 3 and w >= 5:
-            put_roof(x0 + 1, y1 - 1, PIDS['antena'])
-        if w >= 9 and h >= 8:
-            my = (y0 + y1) // 2 + 1
-            for x in range(x0 + 3, x1 - 2, 3):
-                put_roof(x, my, PIDS['claraboia'])
-        return
-    inner = sorted(inner)
-    n = max(1, len(inner) // 28)
-    pool = props or (VENT_GRILLE * 2 + MACHINES_SMALL + PIPES_H + BARRELS)
-    for _ in range(n):
-        x, y = rnd.choice(inner)
-        t = tiles.get(key(x, y, z))
-        if t is not None and not t['items']:
-            t['items'].append(rnd.choice(pool))
-    if len(inner) > 60 and rnd.random() < 0.55:
-        ys = sorted({p[1] for p in inner}); xs = sorted({p[0] for p in inner})
-        y = ys[len(ys) // 2]
-        row = [p for p in inner if p[1] == y]
-        for (x, yy) in row[1:-1]:
-            if (x + y) % 3 == 0:
-                t = tiles.get(key(x, yy, z))
-                if t is not None and not t['items']:
-                    t['items'].append(rnd.choice(NEON_FENCE_H))
+        if len(_reach_inside(acima, [(x, y - 1)], z - 1, block={(x, y)})) >= max(2, 0.6 * (n_up - 1)):
+            return sc, x, y
+    return None
 
 
 def room(x0, y0, x1, y1, z=7, floor=IRON, style='tess', door=(), pz=False, lamps=True, all_ground=False, roof=None):
@@ -672,7 +750,7 @@ def room(x0, y0, x1, y1, z=7, floor=IRON, style='tess', door=(), pz=False, lamps
     if roof:
         for y in range(y0, y1 + 1):
             for x in range(x0, x1 + 1):
-                ground(x, y, roof, z - 1)
+                ground(x, y, piso(roof) if isinstance(roof, str) else roof, z - 1)
                 inside.add((x, y, z - 1))
     return (x0 + 1, y0 + 1, x1 - 1, y1 - 1)
 
@@ -680,73 +758,6 @@ def room(x0, y0, x1, y1, z=7, floor=IRON, style='tess', door=(), pz=False, lamps
 def inner_box(b):
     xs = [p[0] for p in b['inner']]; ys = [p[1] for p in b['inner']]
     return (min(xs), min(ys), max(xs), max(ys))
-
-
-# ---------------- interiores ----------------
-def furnish_bar(inner, crystals=(CR_RED, CR_CYAN)):
-    x0, y0, x1, y1 = inner
-    for x in range(x0 + 1, x1 - 1):
-        if free(x, y0 + 1):
-            put(x, y0 + 1, COUNTER_DARK)
-        if x % 2 == 0 and y0 + 2 <= y1 and free(x, y0 + 2):
-            put(x, y0 + 2, STOOL)
-    for y in range(y0 + 4, y1 - 1, 3):
-        for x in range(x0 + 2, x1 - 1, 4):
-            if free(x, y) and (x, y + 1, 7) not in keep_clear:
-                put(x, y, COUNTER_DARK)
-                if free(x + 1, y):
-                    put(x + 1, y, rng.choice([CHAIR_RED, STOOL]))
-    for (x, y) in ((x0, y1), (x1, y1)):
-        if free(x, y):
-            put(x, y, rng.choice(crystals))
-
-
-def furnish_clinic(inner):
-    x0, y0, x1, y1 = inner
-    for x in range(x0 + 1, x1 - 1, 3):
-        if free(x, y0) and free(x, y0 + 1):
-            put(x, y0, BED_HEAD); put(x, y0 + 1, BED_FOOT)
-    for x in range(x0 + 1, x1, 2):
-        if free(x, y1) and (x, y1 + 1, 7) not in keep_clear:
-            put(x, y1, rng.choice(MACHINES_SMALL))
-    if free(x1, y0):
-        put(x1, y0, CR_CYAN)
-
-
-def furnish_shop(inner, goods):
-    x0, y0, x1, y1 = inner
-    cy = y0 + 2
-    for x in range(x0, x1 + 1):
-        if x != (x0 + x1) // 2 and free(x, cy):
-            put(x, cy, COUNTER_DARK)
-    scatter((x0, y0, x1, y0 + 1), goods, max(2, (x1 - x0) // 2))
-
-
-def stalls(area, goods, lamp_every=6, rows_every=4):
-    """Feira ao ar livre: fileiras de balcões com mercadoria."""
-    x0, y0, x1, y1 = area
-    for y in range(y0, y1 + 1, rows_every):
-        for x in range(x0, x1 + 1):
-            if (x - x0) % 6 in (0, 1, 2) and free(x, y) and (x, y + 1, 7) not in keep_clear:
-                put(x, y, COUNTER_DARK)
-                if free(x, y - 1) and rng.random() < 0.6:
-                    put(x, y - 1, rng.choice(goods))
-        for x in range(x0 + 4, x1, lamp_every):
-            if y + 2 <= y1 and free(x, y + 2):
-                put(x, y + 2, STREET_LAMP)
-
-
-def factory(inner):
-    x0, y0, x1, y1 = inner
-    mid = (y0 + y1) // 2
-    for x in range(x0, x1 + 1):
-        if (x, mid, 7) not in keep_clear:
-            ground(x, mid, HAZARD)
-    for yy in (y0 + 2, y1 - 2):
-        for xx in range(x0 + 2, x1 - 1, 5):
-            if free(xx, yy):
-                put(xx, yy, rng.choice(MACHINES_BIG))
-    scatter(inner, CRATES, (x1 - x0) // 3)
 
 
 # ---------------- paredes (finalização) ----------------
@@ -776,29 +787,116 @@ def wall_piece(l, st):
     return rng.choice(st['v'])
 
 
+def _platibanda(l, sh, sv, se, ss):
+    """platibanda: as bordas sul e leste correm na borda sul/leste do quadro ('pa_'); norte e oeste, na borda norte/oeste ('pb_'), no
+    prumo da fachada de baixo. Os cantos ligam as duas linhas."""
+    f = STYLES[sh or sv or se or ss]['par']; fora = lambda q: q.startswith('pb_'); p = lambda q: [PIDS[f'pb_{f}_{q}']]
+    if l == {'E', 'S'}: return p('nw') if fora(se) else [STYLES['pa_' + f]['pole']]
+    if l == {'W', 'S'}: return p('ne') if fora(sh) else p('c_sw')
+    if l == {'N', 'E'}: return p('sw') if fora(sv) else p('c_ne')
+    if l == {'W', 'N'}: return p('c_nw') if fora(sh) else [STYLES['pa_' + f]['corner']]
+    return [STYLES[q][k][0] for q, k in ((sv, 'v'), (sh, 'h')) if q] or [STYLES['pa_' + f]['pole']]
+
+
+def _pecas(l, sh, sv, se, ss, recua=True):
+    """itens de parede de um ponto. sh = estilo do trecho que chega de oeste (ocupa este quadro na horizontal), sv = do
+    trecho que chega do norte (vertical), se/ss = trechos que saem para leste/sul. recua = o andar de cima começa um quadro para
+    dentro (a quina fecha reta); senão a torre sobe a prumo e a quina é só a pilastra."""
+    a = sh or sv or se or ss
+    if len({STYLES[q].get('par') for q in (sh, sv, se, ss) if q}) == 1 and STYLES[a].get('par'):
+        return _platibanda(l, sh, sv, se, ss)
+    if not STYLES[a].get('novo'):
+        if all(q is None or not STYLES[q].get('novo') for q in (sh, sv, se, ss)):
+            return [wall_piece(l, STYLES[a])]
+    h = lambda st: rng.choice(STYLES[st]['h'])
+    v = lambda st: rng.choice(STYLES[st]['v'])
+    costas = lambda st: st if STYLES[st].get('novo') else 'i_claro'      # topo da parede de dentro visto da rua: sempre o mesmo cinza
+    if sh and sv:
+        if STYLES[sh].get('par') and se and STYLES[se].get('fac') and not STYLES[sv].get('fac'):      # a mureta do terraço encosta na quina da torre:
+            return [h(sh), PIDS['qr_' + STYLES[se]['fac']]]                                          # pilastra no lugar do topo da parede de dentro
+        if STYLES[sv].get('par') and ss and STYLES[ss].get('fac') and not STYLES[sh].get('fac'):
+            return [v(sv), PIDS['qr_' + STYLES[ss]['fac']]]
+        fh, fv = STYLES[sh].get('fac'), STYLES[sv].get('fac')
+        if sh == sv or (fh and fh == fv):
+            return [STYLES[sh]['corner']]
+        return [v(sv), h(sh)] if fh and not fv else [h(sh), v(sv)]        # a fachada por último
+    if sh:
+        if l == {'W', 'S'} and ss and STYLES[ss].get('fac'):                 # a fachada leste nasce aqui: quina com a cara do prédio
+            return [h(costas(sh)), PIDS[STYLES[ss]['quina'] + 'ne'] if recua else PIDS['qr_' + STYLES[ss]['fac']]]
+        return [STYLES[sh]['ne'] if l == {'W', 'S'} and 'ne' in STYLES[sh] else h(sh)]
+    if sv:
+        if l == {'N', 'E'} and se and STYLES[se].get('fac'):
+            return [v(costas(sv)), PIDS[STYLES[se]['quina'] + 'sw'] if recua else PIDS['qr_' + STYLES[se]['fac']]]
+        return [STYLES[sv]['sw'] if l == {'N', 'E'} and 'sw' in STYLES[sv] else v(sv)]
+    q = next((q for q in (ss, se) if q and 'pole' in STYLES[q]), None)
+    return [STYLES[q]['pole'] if q else STYLES['i_escuro']['pole']]
+
+
 def finalize():
-    links = wall_links(edges)
+    links = wall_links(edges); retas = {v for q, v in PIDS.items() if q.startswith('qr_')}
     for k, l in links.items():
-        st = STYLES[styles.get(k, styles.get((k[0] - 1, k[1], k[2]), styles.get((k[0], k[1] - 1, k[2]), 'tess')))]
+        x, y, z = k
+        sh, sv = estilo.get(((x - 1, y, z), 'N')), estilo.get(((x, y - 1, z), 'W'))
         t = tiles.setdefault(k, {'ground': None, 'items': []})
         d = doors.get(k)
-        if d == 'N' and l <= {'E', 'W'}:
-            piece = DOOR_H
-        elif d == 'W' and l <= {'N', 'S'}:
-            piece = DOOR_V
+        st = STYLES.get(sh if d == 'N' else sv) if d else None
+        if d and st:
+            pc = [st.get('door_h' if d == 'N' else 'door_v', DOOR_H if d == 'N' else DOOR_V)]
         else:
-            piece = wall_piece(l, st)
-        t['items'] = [piece] + [i for i in t['items'] if i != STREET_LAMP]
+            pc = _pecas(l, sh, sv, estilo.get((k, 'N')), estilo.get((k, 'W')), (x, y, z - 1) not in links)
+        t['items'] = pc + [i for i in t['items'] if i != STREET_LAMP]
+        if pc[-1] in retas:                         # quina a prumo: o canto do quadro é do lado de fora; mostra o que está embaixo
+            if len(l) == 3:                         # terraço ao lado: o quadro é piso do terraço
+                t['ground'] = tiles[(x - 1, y, z) if STYLES[sh].get('par') else (x, y - 1, z)]['ground']
+            elif z < 7:
+                t['ground'] = None
+            continue
         if t['ground'] is None:
             t['ground'] = rng.choice(IRON)
-    for k, side in hangs:
-        t = tiles.get(k)
-        if not t or not t['items'] or k in doors:
+
+
+_TEX_DE = {v: k[2:] for k, v in PIDS.items() if isinstance(v, int) and k.startswith('p_')
+           and not k.endswith(('_n', '_w', '_nw', '_sa', '_sb', '_san', '_sbn')) and k + '_n' in PIDS}
+_GUIA = {PIDS['side_c' + c]: 'side_c' + c for c in ('E', 'NE', 'SE')}
+
+
+def shade_floors():
+    """troca o piso junto às paredes pela variante com sombra (última coisa a rodar: o resto do gerador compara ids de
+    piso). Parede ao norte/oeste = sombra de contato; fachada leste alta = sombra do prédio sobre a rua."""
+    n = 0
+    sol = {}
+    for (k, side), h in altura.items():                       # a fachada leste do trecho (x,y)-(x,y+1) fica no quadro (x,y+1)
+        x, y, z = k[0], k[1] + 1, k[2]
+        if (x, y, z) in doors:
             continue
-        if side == 'N' and t['items'][0] in ALL_H:
-            t['items'].append(rng.choice(LAMP_H))
-        elif side == 'W' and t['items'][0] in ALL_V:
-            t['items'].append(rng.choice(LAMP_V))
+        a, b = ('sa', 'sa' if h >= 5 else 'sb') if h >= 3 else ('sb', None) if h == 2 else (None, None)
+        if a:
+            sol[(x + 1, y, z)] = a
+            if b and ((x + 1, y - 1, z), 'W') not in estilo:
+                sol.setdefault((x + 2, y, z), b)
+    for k, t in tiles.items():
+        g = t['ground']
+        x, y, z = k
+        if g in _GUIA:
+            s_ = sol.get(k)
+            if s_ and _GUIA[g] + '_' + s_ in PIDS:
+                t['ground'] = PIDS[_GUIA[g] + '_' + s_]; n += 1
+            continue
+        tx = _TEX_DE.get(g)
+        if tx is None:
+            if g != WALK[0] and g not in _LADO:
+                continue
+            tx = 'calcada'
+        norte = ((x - 1, y - 1, z), 'N') in estilo and (x, y - 1, z) not in doors
+        oeste = ((x - 1, y - 1, z), 'W') in estilo and (x - 1, y, z) not in doors
+        s_ = sol.get(k)
+        suf = ('_' + s_ + ('n' if norte else '')) if s_ else ('_n' if norte and not oeste else '_w' if oeste and not norte else '_nw' if norte else '')
+        if suf:
+            t['ground'] = PIDS['p_' + tx + suf]; n += 1
+    return n
+
+
+_LADO = {PIDS['side_%d' % i] for i in range(3)}
 
 
 # ---------------- gerador de lotes (fachadas variadas) ----------------
@@ -847,7 +945,7 @@ def shape_rects(x0, y0, x1, y1, shape, front, rnd):
 
 
 def frontage_row(x0, x1, ys, front, widths, depths, gap=(1, 2), setback=(0, 1), rnd=None, floors_p=((1, 0.7), (2, 0.3)),
-                 shapes=SHAPES, floor_pal=(IRON,), style='tess', zone=None, roof=ROOF_IRON, deco=CRATES + RUBBISH,
+                 shapes=SHAPES, floor_pal=(IRON,), style='tess', zone=None, roof=ROOF_IRON, deco=(),
                  avoid=None):
     """Fila de prédios ao longo de uma rua horizontal. ys = y da linha de fachada (calçada fica além dela).
     front='S': a rua fica ao sul (prédio cresce para o norte a partir de ys); front='N': rua ao norte."""
@@ -877,8 +975,8 @@ def frontage_row(x0, x1, ys, front, widths, depths, gap=(1, 2), setback=(0, 1), 
             b = build(rects, floor=rnd.choice(floor_pal), style=style, doors_=[(front, x + w // 2)], zone=zone,
                       roof=roof, floors=fl)
             if b:
-                bx = inner_box(b)
-                scatter(bx, deco, rnd.randint(1, 3))
+                if deco:
+                    scatter(inner_box(b), deco, rnd.randint(1, 3))
                 out.append(b)
             x += w + rnd.randint(*gap) + 1
         else:
@@ -887,7 +985,7 @@ def frontage_row(x0, x1, ys, front, widths, depths, gap=(1, 2), setback=(0, 1), 
 
 
 def frontage_col(y0, y1, xs, front, widths, depths, gap=(1, 2), setback=(0, 1), rnd=None, floors_p=((1, 0.7), (2, 0.3)),
-                 shapes=('rect', 'rect', 'L'), floor_pal=(IRON,), style='tess', zone=None, roof=ROOF_IRON, deco=CRATES + RUBBISH,
+                 shapes=('rect', 'rect', 'L'), floor_pal=(IRON,), style='tess', zone=None, roof=ROOF_IRON, deco=(),
                  avoid=None):
     """Fila de prédios ao longo de uma rua vertical; front='E' rua a leste (prédio cresce para oeste a partir de xs)."""
     rnd = rnd or rng
@@ -915,7 +1013,8 @@ def frontage_col(y0, y1, xs, front, widths, depths, gap=(1, 2), setback=(0, 1), 
             b = build(rects, floor=rnd.choice(floor_pal), style=style, doors_=[(front, y + w // 2)], zone=zone,
                       roof=roof, floors=fl)
             if b:
-                scatter(inner_box(b), deco, rnd.randint(1, 3))
+                if deco:
+                    scatter(inner_box(b), deco, rnd.randint(1, 3))
                 out.append(b)
             y += w + rnd.randint(*gap) + 1
         else:
@@ -924,7 +1023,7 @@ def frontage_col(y0, y1, xs, front, widths, depths, gap=(1, 2), setback=(0, 1), 
 
 
 def pack_block(area, rnd=None, sizes=((7, 13), (7, 11)), shapes=SHAPES, floor_pal=(IRON,), style='tess', zone=None,
-               roof=ROOF_IRON, floors_p=((1, 0.65), (2, 0.35)), deco=CRATES + RUBBISH, tries=400, min_gap=1, door_to=None):
+               roof=ROOF_IRON, floors_p=((1, 0.65), (2, 0.35)), deco=(), tries=400, min_gap=1, door_to=None):
     """Enche uma área irregular com prédios de tamanhos sorteados (do maior para o menor), cada um com a
     porta voltada para o lado mais próximo de um ponto andável de fora (door_to(x,y) -> bool)."""
     rnd = rnd or rng
@@ -960,7 +1059,8 @@ def pack_block(area, rnd=None, sizes=((7, 13), (7, 11)), shapes=SHAPES, floor_pa
         b = build(rects, floor=rnd.choice(floor_pal), style=style,
                   doors_=[(side, (bx + bx + w) // 2 if side in 'NS' else (by + by + h) // 2)], zone=zone, roof=roof, floors=fl)
         if b:
-            scatter(inner_box(b), deco, rnd.randint(1, 3))
+            if deco:
+                scatter(inner_box(b), deco, rnd.randint(1, 3))
             placed.append(b)
     return placed
 
@@ -975,7 +1075,7 @@ def _floors(rnd, floors_p):
 
 
 def infill(area, rnd=None, sizes=((6, 12), (6, 10)), gap=1, shapes=SHAPES, floor_pal=(IRON,), style='tess', zone=None,
-           roof=ROOF_IRON, floors_p=((1, 0.5), (2, 0.35), (3, 0.15)), deco=CRATES + RUBBISH, front=None, open_p=0.0,
+           roof=ROOF_IRON, floors_p=((1, 0.5), (2, 0.35), (3, 0.15)), deco=(), front=None, open_p=0.0,
            mask=None, tries=5, kind='generic'):
     """Preenchimento denso por varredura (linha a linha): em cada ponto livre tenta um prédio de tamanho e
     forma sorteados; a porta vai para o lado mais 'público' (front(x,y) -> nota: 2 rua/praça, 1 beco, 0 não).
@@ -1029,7 +1129,8 @@ def infill(area, rnd=None, sizes=((6, 12), (6, 10)), gap=1, shapes=SHAPES, floor
                     break
             if done:
                 placed.append(done)
-                scatter(inner_box(done), deco, rnd.randint(1, 3), rnd=rnd)
+                if deco:
+                    scatter(inner_box(done), deco, rnd.randint(1, 3), rnd=rnd)
                 x = done['bbox'][2] + gap + 1
             else:
                 x += 1

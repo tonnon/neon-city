@@ -26,9 +26,10 @@ else:
     import pack
     pack.patch_spr(P.SPR, 'pack_out/Tibia.spr', open('pack_out/novos_sprites.bin', 'rb').read())
 env = dict(os.environ, NEON_ASSETS=os.path.abspath('pack_out'), NEON_PACK_IDS=os.path.abspath('pack_out/ids.json'))
-run(os.path.join(HERE, 'build5.py'), env=env)
 shutil.rmtree('server_out', ignore_errors=True)
-run(os.path.join(HERE, 'server5.py'), 'server_out', env=env)
+tarefas = [(a, subprocess.Popen([py, os.path.join(HERE, a[0]), *a[1:]], env=env)) for a in (('build5.py',), ('server5.py', 'server_out'))]      # mapa e scripts não dependem um do outro
+falhou = [a[0] for a, p in tarefas if p.wait() != 0]
+assert not falhou, 'falhou: %s' % falhou
 # pasta do kit com a versão atual; as de versões antigas saem (são só saída gerada)
 for d in os.listdir(os.path.join(PROJ, 'kit')):
     if re.fullmatch(r'NeonCity(_v\d+)?', d) and d != KIT_NAME:
@@ -42,7 +43,10 @@ for f in ('Tibia.dat', 'items.otb', 'novos_sprites.bin'):
 for f in ('neon_area.bin', 'neon_town.bin'):
     shutil.copy(os.path.join('neon5_out', f), KIT)
 x = open('pack_out/items.xml', encoding='utf-8').read()
-open(os.path.join(KIT, 'novos_itens.xml'), 'w', encoding='utf-8', newline='\n').write('\n'.join(re.findall(r'<item id="326\d\d".*?</item>', x)))
+novos = [m.group(0) for m in re.finditer(r'<item id="(\d+)"[^\n]*?</item>', x) if int(m.group(1)) >= 32600]
+ids_novos = {v for v in json.load(open('pack_out/ids.json')).values() if isinstance(v, int)}
+assert len(novos) == len(ids_novos), ('items.xml incompleto no kit', len(novos), len(ids_novos))      # até a v11 só saíam os ids 326xx
+open(os.path.join(KIT, 'novos_itens.xml'), 'w', encoding='utf-8', newline='\n').write('\n'.join(novos))
 sv = os.path.join(KIT, 'servidor'); shutil.rmtree(sv, ignore_errors=True); os.makedirs(sv)
 shutil.copytree('server_out/data', os.path.join(sv, 'data'))
 for f in ('neon_spawns.xml', 'neon_actions.xml', 'neon_globalevents.xml'):
@@ -51,7 +55,7 @@ m = json.load(open('server_out/manifest.json'))
 open(os.path.join(sv, 'arquivos.txt'), 'w', newline='\r\n').write('\n'.join(f.replace('/', '\\') for f in m['files']) + '\n')
 # catálogo dos veículos como estão no jogo (o antigo catalogo_veiculos_drones.png mostrava os carros velhos)
 import vehicles
-vehicles.preview(KIT, gif=False)
+vehicles.preview(KIT)
 if os.path.exists(os.path.join(KIT, 'catalogo_veiculos_drones.png')):
     os.remove(os.path.join(KIT, 'catalogo_veiculos_drones.png'))
 
@@ -59,63 +63,54 @@ if os.path.exists(os.path.join(KIT, 'catalogo_veiculos_drones.png')):
 info = json.load(open('neon5_out/kit_info.json', encoding='utf-8'))
 V_ = info['version']
 assert V_ == VERSION, (V_, VERSION)
-L = [f'NEON CITY v{V_} - A CIDADE REESTRUTURADA', '=' * 44, '',
+L = [f'NEON CITY v{V_} - QUINAS, OBJETOS E VAGAS', '=' * 36, '',
      'Coloque esta pasta em C:\\OT_Gabbana\\%s (pode apagar a pasta da versao anterior).' % KIT_NAME,
      '1. Feche o servidor e o cliente.',
      '2. Rode INSTALAR.cmd (funciona por cima das versoes anteriores: sempre parte dos originais do backup).',
      '3. Ligue o servidor e o cliente. Com o GOD: /goto %d,%d,%d' % tuple(info['temple']),
      'Para desfazer tudo: DESFAZER.cmd', '',
      f'O QUE MUDOU NA v{V_}',
-     '- Cidade redesenhada do zero: nada de quarteiroes iguais. Templo numa praca octogonal no centro, com',
-     '  depot (%s passos), banco (%s), mercado com comida/ferramentas/pocoes (%s) e dojo de treino (%s) ao redor.'
-     % tuple(info['audit']['distancias'].get(k) for k in ('depot', 'banco', 'comida/ferramentas/pocoes', 'treino')),
-     '- Torre Tessier fecha a vista da Avenida Norte e tem saguao de passagem; heliponto no topo (taxi voador).',
-     '- Anel interno em cruz + anel externo; avenidas chegam em "T" desencontradas; ruas com cotovelo.',
-     '- Bordas fortes: canal em diagonal cortando a cidade, baia com costa diagonal, bacia redonda e a ilha do farol.',
-     '- Cada distrito com padrao proprio: Matrix (grade perfeita de proposito, com falhas e deja vu), Chiba',
-     '  (quadras densas e o beco Nin-Sei), Chuva (canais e pontes, Piramide de 3 andares), Cidade Murada',
-     '  (labirinto murado com rota secreta pelos telhados), Kabuki (rua principal de lojas), Megablocos',
-     '  (H-11 em U com passarela suspensa e o Parque Sintetico), Sprawl (diagonal e sucata), Porto (armazens,',
-     '  pieres, cais e farol).',
-     '- %d predios de tamanhos e formas variadas (L, recortes, T), %d pracas e largos, metro com 4 estacoes.'
-     % (info['buildings'], info['audit']['nos']['quantidade']),
-     '- Becos sem saida agora sempre tem um terminal hackeavel no fim (%d).' % info['audit']['becos_com_recompensa'],
-     '- Transito novo: %d veiculos de 12 tipos (sedan, taxi, viatura, hatch, esportivo, superesportivo, van,'
-     % info['vehicles'],
-     '  picape, viatura voadora e 3 motos com piloto), cada um com cores proprias e rodas girando. Eles deslizam',
-     '  de quadro em quadro (passo de %d ms, igual a animacao do cliente), mantem distancia do carro da frente e'
-     % info['transito'].get('passo_ms', 162),
-     '  buzinam se voce parar na pista. Sem manchas no chao em volta dos carros. Veja veiculos_catalogo.png.',
-     '- Pontes de verdade onde as ruas cruzam o canal (%d): calcadas sobre a agua, guarda-corpo neon, lateral de'
-     % info.get('pontes', 0),
-     '  concreto com pilares, juntas de dilatacao, postes e porticos nas cabeceiras.',
-     '- Todos os predios de 2 ou mais andares (%d) agora tem escada em cada andar, do terreo ao telhado. No'
-     % info['audit'].get('predios_varios_andares', 0),
-     '  telhado sai-se por um alcapao dentro da platibanda (que nao deixa cair). Antes, os andares de cima nao',
-     '  tinham escada.',
-     '- Curvas suaves de verdade: na esquina o carro faz o passo inteiro ja na diagonal (45 graus) e so depois',
-     '  segue reto. A imagem da diagonal e a mesma em qualquer direcao e entra antes do passo: acabou o "flick"',
-     '  para o lado contrario. Carros mais altos (lateral 1,5x), com volume como os objetos do mapa.',
-     '- Backdoors (Matrix, quadra ao lado do Chaveiro): labirinto branco de portas e escadas em 4 andares; as',
-     '  escadas ligam regioes diferentes de cada andar (o caminho sobe e desce, ha becos sem saida) e no 4o andar',
-     '  uma passarela branca atravessa a rua ate o Corredor do Chaveiro.',
-     '- Chateau do Merovingio (a luta da escadaria): salao de marmore com passadeira vermelha, escadarias',
-     '  simetricas, galerias com balaustrada em volta do vao (de cima se ve o salao), estatuas, armaduras, armas',
-     '  antigas e lareiras.',
-     '- Andares de cima mobiliados (%d andares): no Matrix, escritorios do programador, sala dos operadores com'
-     % info.get('andares_mobiliados', 0),
-     '  cadeiras de conexao, racks de servidores, capsulas, o apartamento da Oraculo, o salao do Merovingio e os',
-     '  corredores de portas do Chaveiro; nos outros distritos, apartamentos, escritorios, depositos, oficinas e',
-     '  quartos de hotel.',
-     '- Predios com profundidade: cada andar tem fachada com faixa de vidro, laje marcada e janelas acesas aqui e',
-     '  ali; telhados viraram laje cinza com platibanda neon na cor do distrito e equipamentos organizados',
-     '  (fileira de ar-condicionado, caixa d\'agua, antena com luz de balizamento, claraboias).',
-     '- Distrito Matrix refeito: piso de grade verde com fluxo de codigo nos eixos, totens de codigo nos',
-     '  cruzamentos e cada quadra com um tema (Construto, Saguao com detectores, Escritorio, Programa de Treino,',
-     '  Restaurante, Estacao Limbo, Corredor do Chaveiro, Sala do Arquiteto, Oraculo, Usina de Capsulas),',
-     '  sem lixo, poca ou outdoor solto.',
      '',
-     'NOVOS NPCs E ATIVIDADES',
+     '- As quinas dos predios fecham: a fachada vai ate a borda em todos os andares e nao aparece mais o piso de dentro.',
+     '- A mureta dos telhados fica no prumo da fachada nos quatro lados.',
+     '- Objetos redesenhados em pe, com a inclinacao dos objetos do Tibia e contorno mais nitido (moveis, plantas, estatuas,',
+     '  armaduras, colunas, fontes, maquinas).',
+     '- Os carros estacionados ficam em baias recortadas na calcada. Quem anda na faixa nao passa mais por cima deles.',
+     '',
+     'O QUE VEIO NA v12',
+     '',
+     'Profundidade',
+     '- Todos os %d predios foram refeitos com volume: cada andar tem a propria fachada (janelas acesas, varandas,' % info['buildings'],
+     '  letreiros), os de cima recuam em relacao ao de baixo e a sombra cai na rua. Da calcada se ve quantos andares ha.',
+     '- Cada distrito tem o seu tipo de fachada, de piso e de telhado. O Chateau virou um palacio de pedra.',
+     '- Lanternas, varais, fios, faixas, letreiros e dirigiveis passam por cima da rua, na altura do 1o e do 2o andar.',
+     '- Telhados com uso: heliponto, horta, pombal, festa, painel solar, jardim. Todo andar se alcanca por escada ou',
+     '  elevador, do terreo ao telhado (%d predios de 2 ou mais andares).' % info['audit'].get('predios_varios_andares', 0),
+     '',
+     'Veiculos',
+     '- %d veiculos de 12 tipos, redesenhados com a mesma vista dos veiculos originais do Tibia, em 16 direcoes.' % info['vehicles'],
+     '- Acabou o defeito da imagem virar para o lado errado no meio do caminho. Eram dois problemas: o servidor virava',
+     '  todo NPC parado para o sul uma vez por segundo, e os passos chegavam ao cliente fora de ritmo.',
+     '- Param atras de quem estiver na pista, buzinam e seguem quando a pista abre. Veja veiculos_catalogo.png.',
+     '',
+     'Lugares',
+     '- Os vazios viraram lugares com motivo para existir: drive-in, columbario, domo das memorias, racha de motos, fila',
+     '  da arena, feira da Nin-Sei, pista de danca do Flin, pista de skate, pilhas de trailers, jardins, pesqueiro e os',
+     '  corticos, dentistas e oficinas da Cidade Murada.',
+     '- Os interiores contam uma cena. No Construto: as duas poltronas, a TV e as pilulas. Tambem: o clube do Coelho',
+     '  Branco, a cozinha da Oraculo, a sala do Arquiteto, a usina de capsulas, o conves da nave, a clinica do ripperdoc,',
+     '  o ringue da Arena, o escritorio no topo da Piramide, as celas da delegacia.',
+     '- As tres saidas da cidade estao fechadas com cancela e guarita ate as areas de caca ficarem prontas.',
+     '',
+     'Servicos',
+     '- Cofres do depot no meio da praca do templo (%s passos). Banco a %s, comida e pocoes a %s, treino a %s.'
+     % tuple(info['audit']['distancias'].get(k) for k in ('depot', 'banco', 'comida/ferramentas/pocoes', 'treino')),
+     '- Kaji (Mercado Central): armas de iniciante, flechas e couro, a %s passos do templo.' % info['audit']['distancias']['lojas']['Kaji'],
+     '',
+     'Conserto do instalador',
+     '- Ate a v11 ele registrava no servidor so os 100 primeiros objetos novos. Agora registra todos (%d).' % len(novos),
+     '',
+     'NPCS E ATIVIDADES',
      '- Banqueira Orbital (Banco Orbital): deposit, withdraw, balance, transfer.',
      '- Sarja (Couraca Neon, Kabuki): armaduras, capacetes, pernas e escudos (compra e venda).',
      '- Sensei Kuro e %d bonecos de treino no Dojo Neon, ao lado do templo.' % info['trainers'],
@@ -123,12 +118,10 @@ L = [f'NEON CITY v{V_} - A CIDADE REESTRUTURADA', '=' * 44, '',
      '- Faroleira (Farol da Baia, na ilha): conta onde fica o segredo dos telhados.',
      '- Corvo (Ninho do Corvo, nos telhados da Cidade Murada): recompensa unica para quem achar.',
      '- Metro com 4 estacoes (Central, Sprawl, Kabuki, Chuva): operadores levam por 20 gold, ou va a pe pelo tunel.',
-     '- Kiosk-7 agora vende pocoes basicas e tochas; taxi voador com mais destinos (piramide, porto, parque).',
-     '',
-     'O QUE JA TINHA',
+     '- Kiosk-7: corda, pa, mochila, pocoes basicas e tochas. Taxi voador: heliponto da Torre Tessier.',
      '- %d drones que escaneiam quem passa.' % info['drones'],
      '- Lojas: Doc Vik (pocoes), Dr. Waje (runas), Ono-Sanda (wands/rods), Mestre do Lamen e Ratzo (comida),',
-     '  Pan Nomade (armas), Kiosk-7 (corda, pa, mochila), Wakaku (compra loot), Hassan (doces e pelucias).',
+     '  Pan Nomade (armas), Wakaku (compra loot), Hassan (doces e pelucias).',
      '- Madame Rouge (contrato de entrega, 1h), Morfeu (pilula vermelha/azul), A Oraculo (biscoito diario),',
      '  Detetive Gaff (teste Voight-Kampff), cabines telefonicas, maquinas de venda, teloes e terminais.',
      '', 'NPCS (/goto)']

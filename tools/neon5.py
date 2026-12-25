@@ -29,11 +29,11 @@ def tile(x, y, z=7):
 
 def walkable(x, y, z=7):
     t = tile(x, y, z)
-    if not t or t['ground'] is None or t['ground'] in G.WATER or t['ground'] == G.DOWN_HOLE:
+    if not t or t['ground'] is None or t['ground'] in G.WATER or t['ground'] in G.DESCE:
         return False
     if blocks(t['ground']):
         return False
-    return not any(blocks(iid(i)) or iid(i) in (G.UP_STAIRS,) for i in t['items'])
+    return not any(blocks(iid(i)) or iid(i) in G.SOBE for i in t['items'])
 
 
 def g(x, y, z=7):
@@ -49,7 +49,7 @@ import neon_streets
 STREETS = neon_streets.apply(G, IDS, blocks)
 POST = G.post_streets(IDS, STREETS)          # postes neon nos nós e carros na garagem (depois da limpeza das ruas)
 WALKX = list(G.WALK) + sorted(G.WALK_NEW)
-ROADX = set(G.ROAD) | {G.GLOW} | {IDS[k] for k in IDS if isinstance(IDS[k], int) and k.startswith(('asph_', 'dash_', 'zebra_', 'drain_', 'manhole'))}
+ROADX = set(G.ROAD) | {G.GLOW} | {IDS[k] for k in IDS if isinstance(IDS[k], int) and k.startswith(('asph_', 'dash_', 'zebra_', 'drain_', 'manhole', 'vaga_'))}
 
 # ------------------------------------------------------------------ vehicle routes (local coords, z=7), right-hand traffic
 ROUTES = G.ROUTES          # polígonos retilíneos fechados, já deslocados para a faixa da direita
@@ -76,77 +76,11 @@ for (x, y) in LANES:
     keep = [i for i in t['items'] if not blocks(iid(i))]
     cleared += len(t['items']) - len(keep)
     t['items'] = keep
-# static drone items: the drones now fly as creatures; keep a few parked on rooftop-like sidewalks only
-dr = IDS['drone']
-for k, t in G.tiles.items():
-    if dr in t['items'] and (LOCAL(k)[:2] in LANES or t['ground'] in G.ROAD or R.random() < 0.7):
-        t['items'] = [i for i in t['items'] if i != dr]
-
-
-def ok(x, y, z=7, need_south=True):
-    return G.free(x, y, z) and (x, y) not in LANES and (not need_south or (x, y + 1, z) not in G.keep_clear) \
-        and (x, y - 1, z) not in G.keep_clear
-
-
-def next_to_wall(x, y):
-    return any(G.key(x + dx, y + dy, 7) in G.edges for dx, dy in ((0, 0), (1, 0), (0, 1), (0, -1), (-1, 0)))
-
-
 EXPORT = {'vents': [], 'puddles': [], 'terminals': [], 'phones': [], 'billboards': [], 'vending': [], 'koi': []}
-
-
-def place(n, pick, item, tag=None, tries=6000, cond=lambda x, y: True):
-    c = 0
-    for _ in range(tries):
-        if c >= n:
-            break
-        x, y = pick()
-        if ok(x, y) and cond(x, y):
-            G.put(x, y, item); c += 1
-            if tag:
-                EXPORT[tag].append((X0 + x, Y0 + y, 7))
-    return c
-
-
 PARKED = neon_streets.parking(G, IDS, STREETS, LANES, blocks)
+ONIBUS = neon_streets.pontos_de_onibus(G, IDS, STREETS)
 rnd = lambda: (R.randint(2, N - 3), R.randint(2, N - 3))
-br = lambda: (R.randint(G.RAIN_BOX[0], G.RAIN_BOX[2]), R.randint(G.RAIN_BOX[1], G.RAIN_BOX[3]))
 stats = {}
-# a Matrix é a simulação limpa: sem vapor, poça nem lixo (ela tem a decoração própria no neon7)
-clean = lambda x, y: district(x, y) != 'matrix'
-stats['vents'] = place(50, rnd, IDS['vent'], 'vents', cond=lambda x, y: g(x, y) in WALKX + G.IRON and next_to_wall(x, y) and clean(x, y))
-stats['puddles_br'] = place(36, br, IDS['puddle_rosa'], 'puddles', cond=lambda x, y: g(x, y) in WALKX and (x, y) not in STREETS['zebra'])
-stats['puddles'] = place(10, rnd, IDS['puddle_ciano'], 'puddles', cond=lambda x, y: g(x, y) in WALKX and clean(x, y))
-stats['trash'] = place(30, rnd, IDS['trash'], cond=lambda x, y: clean(x, y) and g(x, y) in WALKX + G.IRON + G.WASTE and next_to_wall(x, y) and G.free(x, y + 1) and g(x, y) not in (IDS['side_cN'], IDS['side_cS'], IDS['side_cE'], IDS['side_cW']))
-
-
-def near_door(x, y):
-    return any(G.key(x + dx, y + dy, 7) in G.doors for dx in range(-3, 4) for dy in range(-2, 0))
-
-
-matrix_core = lambda: (R.randint(7, 176), R.randint(7, 176))
-stats['terminals'] = place(28, matrix_core, IDS['terminal'], 'terminals',
-                           cond=lambda x, y: g(x, y) in WALKX + G.GLASS + G.MARBLE + G.TEAL and near_door(x, y) and G.free(x, y + 1))
-KOI_PTS = sorted(G.LARGO_NS | G.LARGO_CANAL | G.POCO | G.PARK)
-koi_area = lambda: R.choice(KOI_PTS)
-
-
-def open3(x, y):
-    return all(G.free(x + dx, y + dy) and (x + dx, y + dy) not in LANES for dx in (-1, 0, 1) for dy in (-1, 0, 1))
-
-
-stats['koi'] = place(8, koi_area, IDS['koi'], 'koi', cond=lambda x, y: g(x, y) in WALKX + G.MARBLE + G.GLASS and open3(x, y))
-# ramen carts next to the noodle places / night markets
-carts = 0
-for name, lx, ly, lz, ref in G.landmarks:
-    if name.startswith(('Lamen do Dragao', 'Rua Nin-Sei', 'Rua dos Animoides', 'Mercado Central')):
-        bx, by = lx - X0, ly - Y0
-        for dx, dy in ((4, 2), (-4, 2), (5, -2), (-5, -2), (6, 3), (-6, 3), (3, 4), (-3, 4)):
-            x, y = bx + dx, by + dy
-            if ok(x, y) and ok(x - 1, y) and G.free(x, y + 1):
-                G.put(x, y, IDS['ramen_cart']); carts += 1
-                break
-stats['ramen'] = carts
 
 # acesso a pé garantido: remove só a decoração solta que fecha caminho (ver ld_audit.repair)
 import ld_audit
@@ -155,20 +89,18 @@ REPAIRED = ld_audit.repair(sys.modules[__name__])
 DEADENDS = 0
 for (x, y, n) in ld_audit.spurs(sys.modules[__name__]):
     if G.free(x, y) and (x, y) not in LANES and (x, y, 7) not in G.keep_clear:
-        G.put(x, y, IDS['terminal']); EXPORT['terminals'].append((X0 + x, Y0 + y, 7)); DEADENDS += 1
+        G.put(x, y, IDS['terminal']); DEADENDS += 1
 stats['repair_removed'] = len(REPAIRED)
 stats['deadend_terminals'] = DEADENDS
 
-# export positions of interactive objects already on the map (phones, billboards, holograms, vending)
-for k, t in G.tiles.items():
+# posições dos objetos com efeito/uso no servidor (todos postos pelas cenas)
+TAGS = {IDS['vent']: 'vents', IDS['puddle_rosa']: 'puddles', IDS['puddle_ciano']: 'puddles', IDS['terminal']: 'terminals', IDS['phone']: 'phones',
+        IDS['billboard']: 'billboards', IDS['hologram_rosa']: 'billboards', IDS['hologram_ciano']: 'billboards', IDS['koi']: 'koi',
+        IDS['vending_ciano']: 'vending', IDS['vending_rosa']: 'vending', IDS['vending_amarelo']: 'vending'}
+for k, t in sorted(G.tiles.items()):
     for it in t['items']:
-        i = iid(it)
-        if i == IDS['phone']:
-            EXPORT['phones'].append(k)
-        elif i in (IDS['billboard'], IDS['hologram_rosa'], IDS['hologram_ciano']):
-            EXPORT['billboards'].append(k)
-        elif i in (IDS['vending_ciano'], IDS['vending_rosa'], IDS['vending_amarelo']):
-            EXPORT['vending'].append(k)
+        if iid(it) in TAGS:
+            EXPORT[TAGS[iid(it)]].append(k)
 
 # ------------------------------------------------------------------ NPC spots
 used = set()
@@ -185,6 +117,9 @@ def lm(prefix):
 
 def spot(prefix, prefer='inside', z=None, avoid_lanes=True, maxd=40):
     sx, sy, sz = lm(prefix)
+    if z is None and prefix in G.NPC_ANCHOR and walkable(sx, sy, sz) and (sx, sy, sz) not in used and (sx, sy) not in LANES:
+        used.add((sx, sy, sz))          # posto escolhido pela cena (atrás do balcão, na barraca...)
+        return X0 + sx, Y0 + sy, sz
     if z is not None:
         sz = z
     seen = {(sx, sy)}; q = deque([(sx, sy, 0)]); best = None
@@ -246,6 +181,7 @@ NPCS = [
     # v7: serviços que faltavam na cidade principal e novos pontos de interesse
     ('Banqueira Orbital', 'Banco Orbital', 'inside', 1),
     ('Sarja', 'Couraca Neon', 'inside', 1),
+    ('Kaji', 'Barraca do Kaji', 'any', 0),
     ('Sensei Kuro', 'Dojo Neon', 'inside', 1),
     ('Barqueiro', 'Cais do Barqueiro', 'any', 1),
     ('Faroleira', 'Farol da Baia', 'inside', 1),
@@ -254,7 +190,9 @@ NPCS = [
 SPOTS = {}
 for name, anchor, where, radius in NPCS:
     z = 7 if anchor.startswith('Entrada do Esgoto') else None
-    SPOTS[name] = (spot(anchor, where, z=z), radius)
+    p = spot(anchor, where, z=z)
+    # atrás de um balcão o vendedor fica no posto, de frente para o sul
+    SPOTS[name] = (p, 0 if anchor in G.NPC_ANCHOR and not walkable(p[0] - X0, p[1] - Y0 + 1, p[2]) else radius)
 
 # drones: wander over sidewalks and plazas of every district
 DRONES = []
@@ -272,17 +210,33 @@ for (x, y, z) in TRAINERS:
     t = tile(x - X0, y - Y0)
     assert t and walkable(x - X0, y - Y0) and not t['items'], ('treinador bloqueado', x, y)
 
-# vehicles evenly along each route
+# veículos espalhados por igual em cada rota: (tipo, rota, posição, rumo e/s/w/n), sempre num trecho reto, longe de esquina e
+# de outro carro (a carroceria ocupa o quadro da criatura e mais um, ver traffic_sim.body)
+import traffic_sim
 VEHICLES = []
 FLEET = G.FLEET
+_cheio = set()
 for r, fleet in FLEET.items():
-    tl = route_tiles(ROUTES[r])
+    tl = route_tiles(ROUTES[r]); L = len(tl)
+    step = lambda j: (tl[(j + 1) % L][0] - tl[j % L][0], tl[(j + 1) % L][1] - tl[j % L][1])
     for i, kind in enumerate(fleet):
-        x, y = tl[(i * len(tl)) // len(fleet) + 3]
-        VEHICLES.append((kind, r, (X0 + x, Y0 + y, 7)))
+        for o in sorted(range(-L // 2, L // 2), key=abs):
+            j = (i * L) // len(fleet) + 3 + o
+            d = step(j)
+            perto = {tl[(j + k) % L] for k in range(-3, 5)} | set(traffic_sim.body(tl[j % L], d))
+            if all(step(j + k) == d for k in range(-4, 5)) and not perto & _cheio:
+                break
+        else:
+            raise AssertionError(('sem lugar para o veículo', r, kind))
+        x, y = tl[j % L]
+        _cheio |= set(traffic_sim.body((x, y), d))
+        VEHICLES.append((kind, r, (X0 + x, Y0 + y, 7), {(1, 0): 'e', (0, 1): 's', (-1, 0): 'w', (0, -1): 'n'}[d]))
+
+# por último (tudo acima compara ids de piso): sombra de contato das paredes e sombra dos prédios nas ruas
+SOMBRAS = G.shade_floors()
 
 if __name__ == '__main__':
-    print('lanes', len(LANES), 'cleared', cleared, stats, 'parked', PARKED, 'post', POST)
+    print('lanes', len(LANES), 'cleared', cleared, stats, 'parked', PARKED, 'onibus', ONIBUS, 'post', POST)
     print('streets', STREETS['stats'], STREETS['furn'], 'removed', STREETS['removed'])
     for k, v in SPOTS.items():
         print(k, v)

@@ -87,7 +87,7 @@ def render_floor(z, scale=32):
             elev = 0
             stack = ([t['ground']] if t.get('ground') else []) + [V.iid(i) for i in t.get('items', [])]
             for sid in stack:
-                sp, th = item_img(sid, x, y)
+                sp, th = item_img(sid, x, y, z)
                 if sp is None:
                     continue
                 ox, oy = th.offset
@@ -158,7 +158,7 @@ def landmark_list():
 LMS = landmark_list()
 NPCS = [dict(name=k, x=p[0], y=p[1], z=p[2], n=i) for i, (k, (p, r)) in enumerate(V.SPOTS.items(), 1)]
 DRONES = [dict(kind=k, x=p[0], y=p[1]) for k, p in V.DRONES]
-VEHICLES = [dict(kind=k, route=r, x=p[0], y=p[1]) for k, r, p in V.VEHICLES]
+VEHICLES = [dict(kind=k, route=r, x=p[0], y=p[1]) for k, r, p, _ in V.VEHICLES]
 json.dump(dict(landmarks=LMS, npcs=NPCS, drones=DRONES, vehicles=VEHICLES, routes=V.ROUTES,
                origin=[X0, Y0], bounds=list(G.BOUNDS)), open(os.path.join(OUT, 'locais.json'), 'w', encoding='utf-8'),
           ensure_ascii=False, indent=1)

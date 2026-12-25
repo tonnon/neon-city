@@ -21,7 +21,7 @@ def apply(G, IDS, blocks):
     road = {(k[0] - X0, k[1] - Y0) for k, t in tiles.items() if k[2] == 7 and t['ground'] in ROADSET and (k[0] - X0, k[1] - Y0, 7) not in G.inside}
     isroad = road.__contains__
     # a continuous 2-tile concrete sidewalk along every street
-    KEEP = set(G.WATER) | ROADSET | {G.DOWN_HOLE, G.UP_STAIRS} | set(G.BRIDGE) | set(G.GRATE)   # passarelas ficam
+    KEEP = set(G.WATER) | ROADSET | set(G.DESCE) | set(G.SOBE) | set(G.BRIDGE) | set(G.GRATE)   # passarelas ficam
     band = set()
     for (x, y) in road:
         for dx in range(-2, 3):
@@ -88,6 +88,9 @@ def apply(G, IDS, blocks):
                 g = IDS['dash_v']
         t['ground'] = g
         stats[k] += 1
+    # baias de estacionamento recortadas na calçada (antes do meio-fio, que contorna cada baia)
+    baias, vagas = recorta_baias(G, IDS, kind, band, zebra, inter, WALKSET)
+    pista = lambda p: p in road or p in baias
     # drains along the curb, manholes in the lanes
     for (x, y), k in kind.items():
         if (x, y) in zebra or k == 'x':
@@ -108,12 +111,12 @@ def apply(G, IDS, blocks):
         if k[2] != 7 or t['ground'] not in WALKSET:
             continue
         x, y = k[0] - X0, k[1] - Y0
-        c = ''.join(s for s, (dx, dy) in (('N', (0, -1)), ('S', (0, 1)), ('E', (1, 0)), ('W', (-1, 0))) if isroad((x + dx, y + dy)))
+        c = ''.join(s for s, (dx, dy) in (('N', (0, -1)), ('S', (0, 1)), ('E', (1, 0)), ('W', (-1, 0))) if pista((x + dx, y + dy)))
         order = {'N': 0, 'S': 1, 'E': 2, 'W': 3}
         c = ''.join(sorted(c, key=order.get))
         canon = {'NS': 'NS', 'EW': 'EW', 'NE': 'NE', 'NW': 'NW', 'SE': 'SE', 'SW': 'SW', 'NSE': 'NSE', 'NSW': 'NSW', 'NEW': 'NEW', 'SEW': 'SEW'}
         if c == '':
-            nub = [s for s, (dx, dy) in (('NW', (-1, -1)), ('NE', (1, -1)), ('SW', (-1, 1)), ('SE', (1, 1))) if isroad((x + dx, y + dy))]
+            nub = [s for s, (dx, dy) in (('NW', (-1, -1)), ('NE', (1, -1)), ('SW', (-1, 1)), ('SE', (1, 1))) if pista((x + dx, y + dy))]
             t['ground'] = IDS['side_n' + nub[0]] if len(nub) == 1 else IDS['side_%d' % R.choice((0, 0, 1, 2))]
         elif len(c) == 1:
             t['ground'] = IDS['side_c' + c]
@@ -200,24 +203,84 @@ def apply(G, IDS, blocks):
 
     # plazas: lights on an even grid instead of random posts
     PLAZA = set(G.MARBLE) | set(G.GLASS) | set(G.TEAL) | {IDS['side_0'], IDS['side_1'], IDS['side_2']}
+    com_cena = set().union(*G.AREAS.values()) if getattr(G, 'AREAS', None) else set()      # praças com cena têm a própria luz
     for k, t in list(tiles.items()):
         if k[2] != 7:
             continue
         x, y = k[0] - X0, k[1] - Y0
-        if x % 9 == 4 and y % 9 == 4 and t['ground'] in PLAZA and (x, y, 7) not in G.inside \
+        if x % 9 == 4 and y % 9 == 4 and t['ground'] in PLAZA and (x, y) not in com_cena and (x, y, 7) not in G.inside \
                 and all(gt(x + dx, y + dy) in PLAZA and G.free(x + dx, y + dy) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2)):
             if can_put(x, y):
                 G.put(x, y, IDS['streetlight']); furn['plaza_light'] += 1
 
-    return dict(road=road, kind=kind, zebra=zebra, side=side, inter=inter, stats=dict(stats), furn=dict(furn), removed=removed)
+    return dict(road=road, kind=kind, zebra=zebra, side=side, inter=inter, stats=dict(stats), furn=dict(furn), removed=removed, baias=baias, vagas=vagas)
+
+
+# lado da calçada -> (vizinho para fora da pista, lado da linha branca, rumo do carro na mão direita)
+LADOS = {'h': (((0, -1), 'S', 'w'), ((0, 1), 'N', 'e')), 'v': (((-1, 0), 'E', 's'), ((1, 0), 'W', 'n'))}
+
+
+def faixas(G):
+    """quadros por onde os carros passam."""
+    out = set()
+    for pts in G.ROUTES.values():
+        for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]):
+            out.update((x, y) for x in range(min(ax, bx), max(ax, bx) + 1) for y in range(min(ay, by), max(ay, by) + 1))
+    return out
+
+
+def recorta_baias(G, IDS, kind, band, zebra, inter, WALKSET):
+    """o desenho de um carro passa de um quadro de altura: estacionado no quadro vizinho à faixa, o carro que anda aparecia por cima dele.
+    Onde a faixa passa junto ao meio-fio, o estacionamento vira uma baia na primeira fileira da calçada (dois quadros da faixa), de 4, 8
+    ou 12 quadros, e a segunda fileira continua livre para quem anda. Devolve os quadros das baias e as vagas (x, y, eixo, rumo)."""
+    X0, Y0 = G.X0, G.Y0
+    L = faixas(G); proibido = getattr(G, 'NO_PARK', set()) | getattr(G, 'NO_FURNITURE', set())
+    baias, vagas = {}, []
+
+    def calcada(p):
+        k = (X0 + p[0], Y0 + p[1], 7); t = G.tiles.get(k)
+        return t is not None and t['ground'] in WALKSET and G.free(*p) and (p[0], p[1], 7) not in G.inside and p not in proibido and p not in baias
+
+    def serve(x, y, eixo, fora):
+        a, b = fora; d = (x + a, y + b); atras = (x + 2 * a, y + 2 * b)
+        if kind.get((x, y)) != eixo or not calcada(d) or not calcada(atras) or not any((x - a * i, y - b * i) in L for i in (0, 1)):
+            return False
+        if any((X0 + d[0] + i, Y0 + d[1] + j, 7) in G.doors for i in (-1, 0, 1) for j in (-1, 0, 1)):
+            return False
+        return not any((x + i, y + j) in zebra or (x + i, y + j) in inter for i in range(-3, 4) for j in range(-3, 4))
+
+    for eixo in 'hv':
+        for fora, linha, rumo in LADOS[eixo]:
+            borda = sorted(p for p, k in kind.items() if k == eixo and (p[0] + fora[0], p[1] + fora[1]) not in kind)
+            ok = {p for p in borda if serve(*p, eixo, fora)}
+            anda = (lambda p, i: (p[0] + i, p[1])) if eixo == 'h' else (lambda p, i: (p[0], p[1] + i))
+            for p in borda:
+                if (p[0] if eixo == 'h' else p[1]) % 20 != 2:
+                    continue
+                q = [anda(p, i) for i in range(12)]; c = [all(q[j] in ok for j in range(4 * i, 4 * i + 4)) for i in range(3)]
+                for i in range(3):
+                    if c[i]:
+                        for j in range(4 * i, 4 * i + 4):
+                            d = (q[j][0] + fora[0], q[j][1] + fora[1]); baias[d] = linha
+                        v = q[4 * i + 1]; vagas.append((v[0] + fora[0], v[1] + fora[1], eixo, rumo))
+    for (x, y), linha in baias.items():
+        G.tiles[(X0 + x, Y0 + y, 7)]['ground'] = IDS['vaga_' + linha]
+    return baias, vagas
+
+
+# quem mora em cada distrito estaciona o que pode pagar (chaves de vehicles.PARKED)
+POR_ZONA = {'core': ('preto', 'prata', 'azul', 'amarelo', 'preto'), 'chiba': ('preto', 'vermelho', 'prata', 'moto', 'ciano'),
+            'chuva': ('prata', 'azul', 'ciano', 'amarelo'), 'kabuki': ('ciano', 'moto', 'vermelho', 'amarelo', 'moto'),
+            'mega': ('azul', 'ciano', 'prata', 'van'), 'sprawl': ('laranja', 'van', 'moto', 'azul', 'laranja'),
+            'porto': ('van', 'laranja', 'van', 'prata'), 'matrix': ('preto', 'preto'), 'murada': ('moto', 'moto')}
 
 
 def parking(G, IDS, info, lanes, blocks):
-    """parked cars in bays on the curb lane, away from crossings and intersections."""
+    """carros estacionados, virados para o lado em que a faixa anda (mão direita), longe de faixa de pedestre e de cruzamento: nas baias
+    onde a faixa passa junto ao meio-fio (recorta_baias) e no próprio meio-fio onde ela passa longe. Vêm em grupos de até três; cada
+    carro bloqueia os quadros que cobre."""
     X0, Y0 = G.X0, G.Y0
     kind, zebra, inter = info['kind'], info['zebra'], info['inter']
-    cars_e = [IDS['car_%s_east' % c] for c in vehicles.PARKED_KEYS]
-    cars_s = [IDS['car_%s_south' % c] for c in vehicles.PARKED_KEYS]
     WALK_NEW = G.WALK_NEW
     n = 0
     rr = random.Random(77)
@@ -230,15 +293,51 @@ def parking(G, IDS, info, lanes, blocks):
         return not any((x + dx, y + dy) in zebra or (x + dx, y + dy) in inter for dx in range(-r, r + 1) for dy in range(-r, r + 1))
 
     no_park = getattr(G, 'NO_PARK', set())
+
+    def vaga(k, x, y):
+        nx, ny = IDS['_grupo'][k]
+        q = [(x + i, y + j) for j in range(ny) for i in range(nx)]
+        eixo = 'h' if nx > ny or k.endswith(('_e', '_w')) else 'v'
+        rua = lambda p: kind.get(p) == eixo and p not in no_park and clear_zone(*p, 4) and not any((p[0] + i, p[1] + j) in lanes for i in (-1, 0, 1) for j in (-1, 0, 1))
+        if all((p in baias or rua(p)) and G.free(*p) for p in q):
+            for i, p in enumerate(q):
+                G.put(p[0], p[1], IDS['%s_%d' % (k, i)] if len(q) > 1 else IDS.get(k + '_0', IDS.get(k)))
+            return True
+        return False
+
+    baias = info['baias']; fora = {(e, r): f for e in 'hv' for f, _, r in LADOS[e]}
+    for (x, y, eixo, rumo) in info['vagas']:
+        a, b = fora[eixo, rumo]; zona = POR_ZONA.get(G.district_at(x + a * 4, y + b * 4), POR_ZONA['core'])
+        if rr.random() < 0.8 and vaga('carro_%s_%s' % (rr.choice(zona), rumo), x, y):
+            n += 1
+
+    # calçada ao sul da pista: o carro aponta para leste; ao norte, para oeste; a leste, para o norte; a oeste, para o sul
     for (x, y), k in sorted(kind.items()):
-        if (x, y) in lanes or not G.free(x, y) or (x, y) in no_park:
+        for eixo, a, b, rumo in (('h', 0, 1, 'e'), ('h', 0, -1, 'w'), ('v', 1, 0, 'n'), ('v', -1, 0, 's')):
+            if k != eixo or gt(x + a, y + b) not in WALK_NEW or (x if eixo == 'h' else y) % 20 not in (3, 7, 11):
+                continue
+            zona = POR_ZONA.get(G.district_at(x + a * 4, y + b * 4), POR_ZONA['core'])
+            if rr.random() < 0.78 and vaga('carro_%s_%s' % (rr.choice(zona), rumo), x, y):
+                n += 1
+    return n
+
+
+def pontos_de_onibus(G, IDS, info):
+    """um abrigo de ônibus por trecho longo de avenida, de frente para a pista (calçada norte ou oeste), com a linha de passagem livre atrás."""
+    X0, Y0 = G.X0, G.Y0
+    n, feitos = 0, []
+    no_furn = getattr(G, 'NO_FURNITURE', set())
+    side = info['side']
+    for (x, y) in sorted(side):
+        c = [s for s in 'NSEW' if G.tiles[(X0 + x, Y0 + y, 7)]['ground'] == IDS.get('side_c' + s)]
+        if c not in (['S'], ['E']) or any(max(abs(x - a), abs(y - b)) < 44 for a, b in feitos):
             continue
-        if k == 'h' and gt(x, y + 1) in WALK_NEW and x % 16 in (3, 7) and clear_zone(x, y, 4) \
-                and all((x - d, y) not in lanes and kind.get((x - d, y)) == 'h' for d in (1, 2)):
-            if rr.random() < 0.7:
-                G.put(x, y, rr.choice(cars_e)); n += 1
-        elif k == 'v' and gt(x + 1, y) in WALK_NEW and y % 16 in (3, 7) and clear_zone(x, y, 4) \
-                and all((x, y - d) not in lanes and kind.get((x, y - d)) == 'v' for d in (1, 2)):
-            if rr.random() < 0.7:
-                G.put(x, y, rr.choice(cars_s)); n += 1
+        k, q, atras = ('ponto_onibus_s', [(x + i, y) for i in range(3)], (0, -1)) if c == ['S'] else ('ponto_onibus_e', [(x, y + i) for i in range(3)], (-1, 0))
+        volta = [(px + i, py + j) for px, py in q for i in (-1, 0, 1) for j in (-1, 0, 1)]
+        if all(p in side and p not in no_furn and G.free(*p) and G.tiles[(X0 + p[0], Y0 + p[1], 7)]['ground'] == IDS['side_c' + c[0]] for p in q) \
+                and all((px + atras[0], py + atras[1]) in side and G.free(px + atras[0], py + atras[1]) for px, py in q) \
+                and not any((X0 + a, Y0 + b, 7) in G.doors or (a, b) in info['zebra'] or (a, b) in info['inter'] or (a, b) in info['baias'] for a, b in volta):
+            for i, p in enumerate(q):
+                G.put(p[0], p[1], IDS['%s_%d' % (k, i)])
+            feitos.append((x, y)); n += 1
     return n

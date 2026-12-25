@@ -42,10 +42,10 @@ def _bfs(V, starts, z_ok=None, outdoor_only=False):
             if outdoor_only and ((nx, ny, z) in G.inside):
                 continue
             nxt = None
-            if t['ground'] == G.DOWN_HOLE:
+            if t['ground'] in G.DESCE:
                 if not outdoor_only:
                     nxt = (nx, ny + 1, z + 1)
-            elif any(V.iid(i) == G.UP_STAIRS for i in t['items']):
+            elif any(V.iid(i) in G.SOBE for i in t['items']):
                 if not outdoor_only:
                     nxt = (nx, ny - 1, z - 1)
             elif passable(nx, ny, z):
@@ -62,9 +62,9 @@ def _bfs(V, starts, z_ok=None, outdoor_only=False):
 
 
 def _struct_ids(G):
-    st = set(G.ALL_H) | set(G.ALL_V) | {G.DOOR_H, G.DOOR_V, G.UP_STAIRS}
+    st = set(G.ALL_H) | set(G.ALL_V) | {G.DOOR_H, G.DOOR_V} | set(G.SOBE)
     for v in G.STYLES.values():
-        st.update({v['corner'], v['pole']})
+        st.update(v[q] for q in ('corner', 'pole', 'ne', 'sw', 'door_h', 'door_v') if q in v)
     return st
 
 
@@ -83,7 +83,7 @@ def repair(V):
         t = V.tile(x, y, z)
         if z != 7 or t is None or t['ground'] is None or (x, y, 7) in G.inside or G.key(x, y, z) in G.edges:
             return False
-        if t['ground'] in G.WATER or t['ground'] == G.DOWN_HOLE or V.blocks(t['ground']):
+        if t['ground'] in G.WATER or t['ground'] in G.DESCE or V.blocks(t['ground']):
             return False
         ids = [V.iid(i) for i in t['items']]
         return not any(i in STRUCT for i in ids) and any(V.blocks(i) for i in ids)
@@ -103,11 +103,11 @@ def repair(V):
             if t is None or t['ground'] is None:
                 continue
             w = 0
-            if t['ground'] == G.DOWN_HOLE:
+            if t['ground'] in G.DESCE:
                 nxt = (nx, ny + 1, z + 1)
                 if not passable(*nxt):
                     continue
-            elif any(V.iid(i) == G.UP_STAIRS for i in t['items']):
+            elif any(V.iid(i) in G.SOBE for i in t['items']):
                 nxt = (nx, ny - 1, z - 1)
                 if not passable(*nxt):
                     continue
@@ -201,10 +201,17 @@ def audit(V, verbose=True):
     # andares: cada andar (e o telhado de laje) de prédio com 2+ andares precisa ser alcançável a pé
     bad_f = []
     for b in G.buildings:
-        if b['floors'] < 2 or b.get('kind') == 'temple':
+        if (b['floors'] < 2 and not b.get('subir')) or b.get('kind') == 'temple':
             continue
-        zs = [b['z'] - i for i in range(b['floors'])] + ([b['roof']] if b.get('roof') is not None else [])
-        miss = [z for z in zs if not any((x, y, z) in reach for (x, y) in b['inner'])]
+        miss = []
+        for z, lv in b['levels'].items():
+            if lv['kind'] == 'telhado' and b.get('roof') is None:
+                continue
+            if not any((x, y, z) in reach for (x, y) in lv['inner']):
+                miss.append(z)
+            ter = lv.get('terraco')
+            if ter and len(ter) >= 6 and not any((x, y, z) in reach for (x, y) in ter):
+                miss.append('terraco %d' % z)
         if miss:
             bad_f.append((b.get('name') or b.get('kind'), b['bbox'], miss))
     rep['predios_varios_andares'] = sum(1 for b in G.buildings if b['floors'] >= 2 and b.get('kind') != 'temple')
@@ -215,8 +222,12 @@ def audit(V, verbose=True):
     rep['cabines_inalcancaveis'] = [b for b in booths if b not in reach]
 
     # ---------------- distâncias do templo
-    def dist_to(p):
-        return reach.get(p)
+    def dist_to(p, fala=3):
+        """passos até o primeiro ponto de onde dá para conversar com o NPC (talkRadius do servidor), inclusive por cima do balcão."""
+        x, y, z = p
+        ao_redor = [reach[(x + a, y + b, z)] for a in range(-fala, fala + 1) for b in range(-fala, fala + 1)
+                    if (x + a, y + b, z) in reach and ((x + a, y + b, z) in G.inside) == (p in G.inside)]
+        return min(ao_redor) if ao_redor else None
 
     lockers = [loc(k) for k, t in G.tiles.items() if k[2] == 7 and any(V.iid(i) == G.LOCKER for i in t['items'])]
     dl = [reach[(x + a, y + b, z)] for (x, y, z) in lockers for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)) if (x + a, y + b, z) in reach]
@@ -225,11 +236,15 @@ def audit(V, verbose=True):
                        ('metro', 'Operador Central'), ('barco (Styller)', 'Barqueiro'), ('taxi voador', 'Piloto do Spinner')):
         if npc in spots:
             d[label] = dist_to(spots[npc])
-    shops = {n: dist_to(spots[n]) for n in ('Sarja', 'Pan Nomade', 'Ono-Sanda', 'Dr. Waje', 'Doc Vik') if n in spots}
+    shops = {n: dist_to(spots[n]) for n in ('Kaji', 'Sarja', 'Pan Nomade', 'Ono-Sanda', 'Dr. Waje', 'Doc Vik') if n in spots}
     d['loja de equipamento'] = min(v for v in shops.values() if v is not None) if shops else None
     d['lojas'] = shops
     rep['distancias'] = d
-    rep['saidas_do_templo'] = sum(1 for b in G.buildings if b.get('kind') == 'temple' for _ in b['doors'])
+    # templo ao ar livre: em quantas das 8 direções dá para sair andando
+    T_ = getattr(G, 'TEMPLO', set())
+    borda = {(x + a, y + b) for (x, y) in T_ for a in (-1, 0, 1) for b in (-1, 0, 1)} - set(T_)
+    rep['saidas_do_templo'] = len({((x > tx + 2) - (x < tx - 2), (y > ty + 2) - (y < ty - 2)) for (x, y) in borda if (x, y, 7) in reach}) \
+        or sum(1 for b in G.buildings if b.get('kind') == 'temple' for _ in b['doors'])
 
     # ---------------- becos sem saída e bolsões (térreo, ao ar livre)
     out7 = {(x, y) for (x, y, z) in reach if z == 7 and (x, y, 7) not in G.inside}
